@@ -167,13 +167,22 @@ result.
 
 RediSearch is used to narrow the candidate set, never to decide the match: every
 document is confirmed against the requested namespace before it is returned,
-overwritten or deleted. Labels that RediSearch cannot index predictably -- those
-containing a backslash or a control character -- simply widen the candidate set
-rather than narrowing it, which costs a little search time and changes no
-result.
+overwritten or deleted. Narrowing that misses simply widens -- a query that
+matches nothing is retried without it, so a label RediSearch did not index under
+the spelling we guessed costs a scan rather than a lost document.
 
-Upgrading the package is the complete fix. There is no index migration, no schema
-change, no document rewrite, and no additional Redis permissions to grant.
+Upgrading the package is the complete fix. Isolation does not depend on the
+index, and a deployment whose Redis user cannot alter it stays isolated.
+
+`setup()` also adds an exact, case-sensitive `prefix_exact` field with
+`FT.ALTER`, which reindexes the documents already stored -- there is nothing to
+migrate. Point lookups then match on that field rather than on how RediSearch
+tokenises, folds case, or applies the stopword list a given index defines.
+Granting `FT.ALTER` to the user that runs `setup()` is what enables it; without
+it the store logs once at startup and narrows the old way, which is less
+selective and no less correct. Descendant search always narrows on the text
+field, because a tag prefix wildcard is capped by `MAXEXPANSIONS` and would
+silently drop matches past it.
 
 `setup()` creates the indexes it needs and tolerates a denied `FT.CREATE` when the
 existing index is already searchable, so a client restricted to query permissions
