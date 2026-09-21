@@ -412,3 +412,60 @@ it("creates a missing vector index while retaining an existing store index", asy
     await store.search(["wide", "legacy"], { query: "hello", limit: 400 })
   ).toHaveLength(300);
 });
+
+it("isolates namespaces differing only by case through the exact field", async () => {
+  // The vector that compromised the Python implementation of this store: a
+  // TEXT field folds case, so ("tenant","A") and ("tenant","a") collide.
+  await store.put(["case", "a"], "k", { owner: "lower" });
+  await store.put(["case", "A"], "k", { owner: "upper" });
+  expect((await store.get(["case", "a"], "k"))?.value).toEqual({
+    owner: "lower",
+  });
+  expect((await store.get(["case", "A"], "k"))?.value).toEqual({
+    owner: "upper",
+  });
+  // A write to one must not delete the other, which is what it used to do.
+  await store.put(["case", "A"], "k", { owner: "upper-2" });
+  expect((await store.get(["case", "a"], "k"))?.value).toEqual({
+    owner: "lower",
+  });
+});
+
+it("isolates namespaces even when the exact field is unavailable", async () => {
+  // An index the alter never reached: the store must still keep namespaces
+  // apart, because the check that does so is applied to what comes back,
+  // not to the query that fetched it.
+  const own = await createRedisContainer();
+  try {
+    await own.client.ft.create(
+      "store",
+      {
+        // Exactly the schema an earlier release created: no exact field.
+        "$.prefix": { type: SchemaFieldTypes.TEXT, AS: "prefix" },
+        "$.key": { type: SchemaFieldTypes.TAG, AS: "key" },
+        "$.created_at": { type: SchemaFieldTypes.NUMERIC, AS: "created_at" },
+        "$.updated_at": { type: SchemaFieldTypes.NUMERIC, AS: "updated_at" },
+      },
+      { ON: "JSON", PREFIX: "store:" }
+    );
+    const denied = new RedisStore(own.client);
+    vi.spyOn(own.client.ft, "alter").mockRejectedValue(new Error("NOPERM"));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await denied.setup();
+
+    await denied.put(["fb", "a"], "k", { owner: "lower" });
+    await denied.put(["fb", "A"], "k", { owner: "upper" });
+    expect((await denied.get(["fb", "a"], "k"))?.value).toEqual({
+      owner: "lower",
+    });
+    expect((await denied.get(["fb", "A"], "k"))?.value).toEqual({
+      owner: "upper",
+    });
+    expect(
+      (await denied.search(["fb", "a"])).map((i) => i.namespace.join("."))
+    ).toEqual(["fb.a"]);
+    vi.mocked(console.warn).mockRestore();
+  } finally {
+    await own.cleanup();
+  }
+}, 60000);
