@@ -274,6 +274,28 @@ describe("exact namespace field", () => {
     vi.mocked(client.ft.alter).mockRejectedValue(new Error("NOPERM"));
     await expect(new RedisStore(client).setup()).resolves.toBeUndefined();
   });
+
+  it("probes the field once during setup", async () => {
+    const client = createStubClient();
+    await new RedisStore(client).setup();
+    expect(client.ft.search).toHaveBeenCalledWith(
+      "store",
+      expect.stringContaining("@prefix_exact:"),
+      expect.objectContaining({ LIMIT: { from: 0, size: 0 } })
+    );
+  });
+
+  it("warns when the field cannot be queried", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.create).mockResolvedValue("OK");
+    vi.mocked(client.ft.search).mockRejectedValue(new Error("Unknown field"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await new RedisStore(client).setup();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("does not isolate namespaces")
+    );
+    warn.mockRestore();
+  });
 });
 
 describe("setup and error handling", () => {

@@ -456,6 +456,32 @@ export class RedisStore {
   }
 
   /**
+   * Whether `EXACT_NAMESPACE_FIELD` can be queried. Decided once, in
+   * `setup()`, and false until then so that an unprepared store matches the
+   * way it always did rather than against a field that may not exist.
+   */
+  private exactNamespaceAvailable = false;
+
+  /**
+   * Decide whether the exact field is queryable on `index`.
+   *
+   * One search settles it, and any error at all means no. Reading the
+   * server's error text is exactly what this avoids: every failure -- an
+   * older server, a denied alter, a field that was never added -- leads to
+   * the same place, which is the matching used before this release.
+   */
+  private async probeExactNamespaceField(index: string): Promise<boolean> {
+    try {
+      await this.client.ft.search(index, `@${EXACT_NAMESPACE_FIELD}:{probe}`, {
+        LIMIT: { from: 0, size: 0 },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Add the exact namespace field to `index` if it is not already there.
    *
    * FT.ALTER reindexes the documents already stored, so nothing has to be
@@ -520,6 +546,18 @@ export class RedisStore {
 
       await this.ensureIndex(SCHEMAS[1].index, vectorSchema, SCHEMAS[1].prefix);
       await this.addExactNamespaceField(SCHEMAS[1].index);
+    }
+
+    this.exactNamespaceAvailable = await this.probeExactNamespaceField(
+      SCHEMAS[0].index
+    );
+    if (!this.exactNamespaceAvailable) {
+      console.warn(
+        `RedisStore: "${EXACT_NAMESPACE_FIELD}" is not queryable, so ` +
+          "namespace matching falls back to the behaviour of earlier " +
+          "releases, which does not isolate namespaces. Run setup() as a " +
+          `Redis user permitted to FT.ALTER the "${SCHEMAS[0].index}" index.`
+      );
     }
   }
 
