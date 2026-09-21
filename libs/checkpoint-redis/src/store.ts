@@ -304,57 +304,17 @@ const SCHEMAS = [
 ];
 
 /**
- * RediSearch's default stopword list. These are never indexed, so using one as
- * a query term would exclude every document instead of narrowing the search.
+ * Everything outside the set a query term may safely carry: letters, digits,
+ * "_" and non-ASCII. Namespace labels reach the query from the caller, so a
+ * term built from anything else could close the clause and write its own --
+ * `@prefix:(`, `|` and `)` are all query syntax. Splitting on this makes that
+ * structurally impossible rather than escaped-and-hopefully-correct.
+ *
+ * It is not a model of RediSearch's tokeniser and does not need to be. A term
+ * that turns out not to be indexed simply finds nothing, and a search that
+ * finds nothing widens rather than reporting an empty namespace.
  */
-const REDISEARCH_STOPWORDS = new Set([
-  "a",
-  "is",
-  "the",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "but",
-  "by",
-  "for",
-  "if",
-  "in",
-  "into",
-  "it",
-  "no",
-  "not",
-  "of",
-  "on",
-  "or",
-  "such",
-  "that",
-  "their",
-  "then",
-  "there",
-  "these",
-  "they",
-  "this",
-  "to",
-  "was",
-  "will",
-  "with",
-]);
-
-/**
- * Characters RediSearch removes while joining the text on either side into a
- * single term: control characters and the backslash. A term read off a label
- * holding one was never indexed under that spelling.
- */
-const FUSES_TERMS = /[\u0000-\u001f\u007f\\]/;
-
-/**
- * Term boundaries: ASCII punctuation and space. Letters, digits, "_" and every
- * non-ASCII character are term content, so "café" is a term of its own.
- */
-const NOT_TERM_CHARACTER = /[^a-zA-Z0-9_\u0080-\uffff]+/;
+const UNSAFE_IN_TERM = /[^a-zA-Z0-9_\u0080-\uffff]+/;
 
 /**
  * Documents per candidate page. Candidates are an over-approximation, so a
@@ -562,33 +522,34 @@ export class RedisStore {
   }
 
   /**
-   * An indexed query matching a superset of `prefix` and its descendants.
+   * A query narrowing to `prefix`, and to its descendants when `descendants`
+   * is set.
    *
-   * RediSearch cuts a label into terms at ASCII punctuation, so the word runs
-   * of "acme-notes" are terms we can search for. Everything else -- letters,
-   * digits, "_", and every non-ASCII character -- is content of the run it
-   * sits in, so "café" is a term in its own right. The exception, measured
-   * rather than assumed, is a backslash or a control character: those fuse the
-   * runs on either side into one term, so no term read off such a label was
-   * ever indexed. Terms intersect, so a single term the index never stored
-   * makes the whole query match nothing -- such labels are skipped whole
-   * rather than guessed at. Stopwords are dropped because a query of nothing
-   * but stopwords matches nothing; beside a real term they are merely ignored.
-   * Labels are joined by ".", always a separator, so each is read
-   * independently of whatever its neighbours hold.
+   * A point lookup uses the exact field, so RediSearch's tokeniser, its
+   * stopword list -- which an index may define for itself -- and its case
+   * folding are all irrelevant to it. That is the path the cross-namespace
+   * read and the destructive overwrite both ran through.
    *
-   * Every omission only widens the candidate set. Narrowing is an optimisation
-   * here; callers confirm the exact namespace on the documents they read, and
-   * that check is what actually keeps namespaces apart.
+   * Descendant search cannot: a TAG prefix wildcard is capped by
+   * MAXEXPANSIONS, 200 by default, and silently drops every match past it --
+   * a namespace with 300 descendants comes back with 200. It narrows on the
+   * TEXT field instead and leans on the namespace check applied to the rows
+   * that return, which is what makes it correct either way.
    */
-  private namespaceCandidateQuery(prefix: string): string {
-    const terms = [];
-    for (const label of prefix.split(".")) {
-      if (FUSES_TERMS.test(label)) continue;
-      for (const run of label.split(NOT_TERM_CHARACTER))
-        if (run !== "" && !REDISEARCH_STOPWORDS.has(run.toLowerCase()))
-          terms.push(run);
-    }
+  private namespaceQuery(prefix: string, descendants: boolean): string {
+    if (prefix === "") return "*";
+    if (descendants || !this.exactNamespaceAvailable)
+      return this.textNamespaceQuery(prefix);
+    return `@${EXACT_NAMESPACE_FIELD}:{${this.escapeTagValue(prefix)}}`;
+  }
+
+  /**
+   * Narrow on the TEXT field, using only the runs of a label that are safe to
+   * put in a query. Omitting a run only widens the candidate set, and a query
+   * that narrows to nothing is widened by the caller rather than believed.
+   */
+  private textNamespaceQuery(prefix: string): string {
+    const terms = prefix.split(UNSAFE_IN_TERM).filter((t) => t !== "");
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
   }
 
@@ -634,7 +595,7 @@ export class RedisStore {
     prefix: string,
     key: string
   ): Promise<{ id: string; value: StoreDocument } | undefined> {
-    const candidates = this.namespaceCandidateQuery(prefix);
+    const candidates = this.namespaceQuery(prefix, false);
     // The empty string is a usable key, but `@key:{}` is not a legal TAG
     // filter, so there the candidate query has to carry the lookup alone.
     const query =
@@ -642,6 +603,29 @@ export class RedisStore {
         ? candidates
         : `(${candidates}) (@key:{${this.escapeTagValue(key)}})`;
 
+    for await (const page of this.candidatePages("store", query))
+      for (const doc of page) {
+        const value = doc.value as unknown as StoreDocument;
+        if (value.prefix === prefix && value.key === key)
+          return { id: doc.id, value };
+      }
+
+    // Nothing matched. On the exact field that is the answer, but a narrowed
+    // TEXT query can also find nothing because a term it guessed at was
+    // never indexed under that spelling -- a label holding a backslash, or a
+    // word this index happens to treat as a stopword. Widening rather than
+    // believing the empty result is what keeps those documents reachable.
+    if (!this.exactNamespaceAvailable && candidates !== "*")
+      return this.findDocumentUnnarrowed(prefix, key);
+    return undefined;
+  }
+
+  /** `findDocument` again with nothing but the key to narrow on. */
+  private async findDocumentUnnarrowed(
+    prefix: string,
+    key: string
+  ): Promise<{ id: string; value: StoreDocument } | undefined> {
+    const query = key === "" ? "*" : `@key:{${this.escapeTagValue(key)}}`;
     for await (const page of this.candidatePages("store", query))
       for (const doc of page) {
         const value = doc.value as unknown as StoreDocument;
@@ -658,40 +642,58 @@ export class RedisStore {
     offset: number,
     vectorBytes?: Buffer
   ): Promise<CandidateDocument[]> {
-    const query = this.namespaceCandidateQuery(prefix);
+    const narrowed = this.namespaceQuery(prefix, true);
     const wanted = offset + limit;
 
     if (vectorBytes) {
-      // KNN returns only the `k` nearest candidates, so a document rejected
-      // here cannot be recovered by paging -- widen `k` and search again. The
-      // candidate query already excludes everything but `prefix` and the
-      // namespaces sharing its tokens, so this normally runs once.
-      for (let k = Math.max(CANDIDATE_PAGE_SIZE, wanted); ; k *= 2) {
-        const results = await this.client.ft.search(
-          "store_vectors",
-          `(${query})=>[KNN ${k} @embedding $BLOB]`,
-          {
-            PARAMS: { BLOB: vectorBytes },
-            DIALECT: 2,
-            SORTBY: { BY: "__embedding_score", DIRECTION: "ASC" as const },
-            LIMIT: { from: 0, size: k },
-            RETURN: ["prefix", "key", "__embedding_score"],
-          }
-        );
-        const nearest = this.withinNamespace(results.documents, prefix);
-        if (nearest.length >= wanted || results.documents.length < k)
-          return nearest.slice(offset, offset + limit);
-      }
+      const nearestFor = async (query: string) => {
+        // KNN returns only the `k` nearest candidates, so a document rejected
+        // here cannot be recovered by paging -- widen `k` and search again. The
+        // candidate query already excludes everything but `prefix` and the
+        // namespaces sharing its tokens, so this normally runs once.
+        for (let k = Math.max(CANDIDATE_PAGE_SIZE, wanted); ; k *= 2) {
+          const results = await this.client.ft.search(
+            "store_vectors",
+            `(${query})=>[KNN ${k} @embedding $BLOB]`,
+            {
+              PARAMS: { BLOB: vectorBytes },
+              DIALECT: 2,
+              SORTBY: { BY: "__embedding_score", DIRECTION: "ASC" as const },
+              LIMIT: { from: 0, size: k },
+              RETURN: ["prefix", "key", "__embedding_score"],
+            }
+          );
+          const nearest = this.withinNamespace(results.documents, prefix);
+          if (nearest.length >= wanted || results.documents.length < k)
+            return nearest;
+        }
+      };
+
+      let nearest = await nearestFor(narrowed);
+      if (nearest.length === 0 && narrowed !== "*")
+        nearest = await nearestFor("*");
+      return nearest.slice(offset, offset + limit);
     }
 
-    const collected: CandidateDocument[] = [];
-    for await (const page of this.candidatePages("store", query, {
-      SORTBY: { BY: "created_at", DIRECTION: "DESC" },
-    })) {
-      collected.push(...this.withinNamespace(page, prefix));
-      if (collected.length >= wanted) break;
-    }
-    return collected.slice(offset, offset + limit);
+    const collect = async (q: string) => {
+      const found: CandidateDocument[] = [];
+      for await (const page of this.candidatePages("store", q, {
+        SORTBY: { BY: "created_at", DIRECTION: "DESC" },
+      })) {
+        found.push(...this.withinNamespace(page, prefix));
+        if (found.length >= wanted) break;
+      }
+      return found;
+    };
+
+    // An empty result can mean an empty namespace, or a term taken from a
+    // label that was never indexed under that spelling -- a backslash in the
+    // label, or a word this index treats as a stopword. Those are
+    // indistinguishable from here, so widen rather than believe it. The scan
+    // only ever runs over a result that was already empty.
+    let found = await collect(narrowed);
+    if (found.length === 0 && narrowed !== "*") found = await collect("*");
+    return found.slice(offset, offset + limit);
   }
 
   async get(

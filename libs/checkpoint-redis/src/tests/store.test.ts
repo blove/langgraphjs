@@ -61,12 +61,26 @@ describe("namespace boundaries", () => {
   });
 });
 
-describe("namespace candidate queries", () => {
+describe("namespace queries", () => {
+  /** A store whose probe has succeeded, so the exact field is in use. */
+  const preparedStore = async (client: ReturnType<typeof createStubClient>,
+    store: RedisStore) => {
+    await store.setup();
+    vi.mocked(client.ft.search).mockClear();
+    return store;
+  };
+
   it.each([false, true])(
-    "narrows candidates with the indexed prefix tokens with vector=%s",
+    "narrows descendant search with the text field with vector=%s",
     async (vector) => {
+      // Not the exact field: a TAG prefix wildcard is capped by
+      // MAXEXPANSIONS and silently truncates. Correctness here comes from
+      // the namespace check applied to what returns, not from the query.
       const client = createStubClient();
-      const store = vector ? createVectorStore(client) : new RedisStore(client);
+      const store = await preparedStore(
+        client,
+        vector ? createVectorStore(client) : new RedisStore(client)
+      );
       await store.search(["tenant", "acme-notes"], {
         offset: 2,
         limit: 3,
@@ -84,52 +98,21 @@ describe("namespace candidate queries", () => {
 
   it("searches every namespace for an empty prefix", async () => {
     const client = createStubClient();
-    await new RedisStore(client).search([]);
+    const store = await preparedStore(client, new RedisStore(client));
+    await store.search([]);
     expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe("*");
   });
 
-  it("scopes lookups by prefix tokens and the exact key", async () => {
+  it("cannot be rewritten by a crafted label", async () => {
     const client = createStubClient();
-    await new RedisStore(client).get(["tenant", "acme"], "k");
-    expect(client.ft.search).toHaveBeenCalledWith(
-      "store",
-      "(@prefix:(tenant acme)) (@key:{k})",
-      { LIMIT: { from: 0, size: 100 } }
-    );
-  });
-
-  it("drops terms Redis would not have indexed", async () => {
-    const client = createStubClient();
-    const store = new RedisStore(client);
-    const queryFor = async (label: string) => {
-      vi.mocked(client.ft.search).mockClear();
-      await store.search(["tenant", label]);
-      return vi.mocked(client.ft.search).mock.calls[0][1];
-    };
-
-    // Punctuation separates, so the word runs around it are real terms.
-    expect(await queryFor("a|b")).toBe("@prefix:(tenant b)");
-    expect(await queryFor("a,b")).toBe("@prefix:(tenant b)");
-    // "a" alone is a stopword, which RediSearch never indexes.
-    expect(await queryFor("a")).toBe("@prefix:(tenant)");
-    // Non-ASCII is term content, not a separator, so such labels narrow too.
-    expect(await queryFor("café")).toBe("@prefix:(tenant café)");
-    expect(await queryFor("日本語")).toBe("@prefix:(tenant 日本語)");
-    expect(await queryFor("naïve-notes")).toBe("@prefix:(tenant naïve notes)");
-    // A backslash or control character fuses the runs on either side into one
-    // term, so nothing read off those labels was indexed -- skip them whole.
-    expect(await queryFor("a\\b")).toBe("@prefix:(tenant)");
-    expect(await queryFor("a/b\né")).toBe("@prefix:(tenant)");
-    // Punctuation is query syntax, so a label cannot rewrite the query.
-    expect(await queryFor("a) | @prefix:(victim")).toBe(
-      "@prefix:(tenant prefix victim)"
-    );
-  });
-
-  it("matches every namespace when no usable term survives", async () => {
-    const client = createStubClient();
-    await new RedisStore(client).search(["*"]);
-    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe("*");
+    const store = await preparedStore(client, new RedisStore(client));
+    await store.get(["tenant", "a} | @prefix_exact:{victim"], "k");
+    const query = vi.mocked(client.ft.search).mock.calls[0][1] as string;
+    // Every brace and pipe the label carried is escaped, so the query keeps
+    // exactly one TAG clause and the label stays a value inside it.
+    expect(query.match(/@prefix_exact:\{/g)).toHaveLength(1);
+    expect(query).toContain("\\}");
+    expect(query).toContain("\\|");
   });
 });
 
@@ -249,7 +232,11 @@ describe("vector search isolation", () => {
       query: "notes",
     });
     expect(items).toEqual([]);
-    expect(client.ft.search).toHaveBeenCalledTimes(1);
+    // Exhaustion stops the doubling loop rather than spinning it. The empty
+    // result is then retried once without the narrowing, because a narrowed
+    // query that finds nothing cannot be told apart from an empty namespace.
+    expect(client.ft.search).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(client.ft.search).mock.calls[1][1]).toContain("(*)=>[KNN");
   });
 });
 
@@ -283,6 +270,32 @@ describe("exact namespace field", () => {
       expect.stringContaining("@prefix_exact:"),
       expect.objectContaining({ LIMIT: { from: 0, size: 0 } })
     );
+  });
+
+  it("builds an exact, escaped point query when the field is there", async () => {
+    const client = createStubClient();
+    const store = new RedisStore(client);
+    await store.setup();
+    vi.mocked(client.ft.search).mockClear();
+    await store.get(["tenant", "acme-notes"], "k");
+    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
+      "(@prefix_exact:{tenant\\.acme\\-notes}) (@key:{k})"
+    );
+  });
+
+  it("falls back to the previous query when the field is missing", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.create).mockResolvedValue("OK");
+    vi.mocked(client.ft.search).mockRejectedValueOnce(new Error("Unknown"));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new RedisStore(client);
+    await store.setup();
+    vi.mocked(client.ft.search).mockClear();
+    await store.get(["tenant", "acme-notes"], "k");
+    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
+      "(@prefix:(tenant acme notes)) (@key:{k})"
+    );
+    vi.mocked(console.warn).mockRestore();
   });
 
   it("warns when the field cannot be queried", async () => {
