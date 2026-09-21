@@ -339,6 +339,31 @@ const SCHEMAS = [
   },
 ];
 
+/** Documents read per page while looking for an exact namespace match. */
+const CANDIDATE_PAGE_SIZE = 100;
+
+/**
+ * Neighbours a vector search asks for on its one retry, when too few of the
+ * nearest belonged to the caller's namespace. Bounded rather than doubled
+ * until it fits: RediSearch refuses a request above `MAXSEARCHRESULTS`,
+ * which would turn a sparse namespace into an error instead of a short page.
+ */
+const KNN_RETRY_LIMIT = 1000;
+
+/**
+ * Whether `found` names `prefix` itself or a namespace nested inside it.
+ *
+ * Anchored at segment boundaries, which is the whole point: "tenant.a"
+ * contains "tenant.a.notes" but never "tenant.ab", "a.tenant" or "tenant.A".
+ * An empty prefix matches everything.
+ *
+ * RediSearch decides which documents to look at; this decides which of them
+ * belong to the caller. Exported so the rule can be tested on its own.
+ */
+export function isWithinNamespace(found: string, prefix: string): boolean {
+  return prefix === "" || found === prefix || found.startsWith(`${prefix}.`);
+}
+
 export class RedisStore {
   private readonly client: RedisConnection;
   private readonly indexConfig?: IndexConfig;
@@ -434,70 +459,91 @@ export class RedisStore {
     }
   }
 
+  /**
+   * An indexed query matching a superset of `prefix` and its descendants.
+   *
+   * Terms are restricted to characters that cannot close a query clause.
+   * Namespace labels come from the caller, so a term carrying `(`, `)` or `|`
+   * could rewrite the query -- this makes that impossible by construction
+   * rather than by escaping. It is not a model of how RediSearch tokenises,
+   * and does not need to be: dropping a run only widens the candidate set,
+   * and callers confirm the namespace on the documents they read.
+   */
+  private namespaceTerms(prefix: string): string {
+    const terms = prefix
+      .split(/[^a-zA-Z0-9_-￿]+/)
+      .filter((term) => term !== "");
+    return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
+  }
+
+  /**
+   * The document at exactly `prefix`/`key`, ignoring near matches.
+   *
+   * The indexed query only narrows, so a page can be entirely near misses and
+   * the document being sought can sit on any later page. Taking the first hit
+   * instead is what let a read -- and a `put` choosing what to replace --
+   * reach another namespace.
+   */
+  private async findDocument(
+    prefix: string,
+    key: string
+  ): Promise<{ id: string; value: StoreDocument } | undefined> {
+    const scan = async (query: string) => {
+      for (let from = 0; ; from += CANDIDATE_PAGE_SIZE) {
+        const results = await this.client.ft.search("store", query, {
+          LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
+        });
+        for (const doc of results.documents) {
+          const value = doc.value as unknown as StoreDocument;
+          if (value.prefix === prefix && value.key === key)
+            return { id: doc.id, value };
+        }
+        if (
+          results.documents.length === 0 ||
+          from + results.documents.length >= results.total
+        )
+          return undefined;
+      }
+    };
+
+    const candidates = this.namespaceTerms(prefix);
+    // The empty string is a usable key, but `@key:{}` is not a legal TAG
+    // filter, so there the candidate query has to carry the lookup alone.
+    const keyFilter =
+      key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
+    const hit = await scan(
+      keyFilter === undefined ? candidates : `(${candidates}) (${keyFilter})`
+    );
+    if (hit !== undefined || candidates === "*") return hit;
+
+    // Finding nothing does not prove nothing is there. A term read off a
+    // label may never have been indexed under that spelling -- a backslash
+    // joins the runs around it, and an index defines its own stopwords --
+    // and those two cases are indistinguishable from an absent document.
+    // Ask again without the narrowing rather than believe it.
+    return scan(keyFilter ?? "*");
+  }
+
   async get(
     namespace: string[],
     key: string,
     options?: { refreshTTL?: boolean }
   ): Promise<Item | null> {
+    // `["a.b"]` and `["a","b"]` flatten to the same prefix, so reading a
+    // dotted label is itself the cross-namespace read. `put` has rejected
+    // these for several releases; a read of one finds nothing.
+    if (!this.isValidNamespace(namespace)) return null;
     const prefix = namespace.join(".");
-    // For TEXT fields, we need to match all tokens (split by dots and hyphens)
-    const tokens = prefix.split(/[.-]/).filter((t) => t.length > 0);
-    const prefixQuery =
-      tokens.length > 0 ? `@prefix:(${tokens.join(" ")})` : "*";
-
-    // For TAG fields in curly braces, escape special characters
-    // Handle empty string as a special case
-    let query: string;
-    if (key === "") {
-      // For empty keys, search by prefix and filter results
-      query = prefixQuery;
-    } else {
-      const escapedKey = this.escapeTagValue(key);
-      query = `(${prefixQuery}) (@key:{${escapedKey}})`;
-    }
 
     try {
-      const results = await this.client.ft.search("store", query, {
-        LIMIT: { from: 0, size: key === "" ? 100 : 1 },
-      });
+      const found = await this.findDocument(prefix, key);
+      if (!found) return null;
 
-      if (!results || !results.documents || results.documents.length === 0) {
-        return null;
-      }
-
-      // For empty key, filter to find the exact match
-      if (key === "") {
-        for (const doc of results.documents) {
-          const jsonDoc = doc.value as unknown as StoreDocument;
-          if (jsonDoc.key === "" && jsonDoc.prefix === prefix) {
-            const docId = doc.id;
-
-            // Refresh TTL if requested
-            if (options?.refreshTTL) {
-              await this.refreshItemTTL(docId);
-            }
-
-            return {
-              value: jsonDoc.value,
-              key: jsonDoc.key,
-              namespace: jsonDoc.prefix.split("."),
-              created_at: new Date(jsonDoc.created_at / 1000000),
-              updated_at: new Date(jsonDoc.updated_at / 1000000),
-            };
-          }
-        }
-        return null;
-      }
-
-      const doc = results.documents[0];
-      const jsonDoc = doc.value as unknown as StoreDocument;
-      const docId = doc.id;
-
-      // Refresh TTL if requested
       if (options?.refreshTTL) {
-        await this.refreshItemTTL(docId);
+        await this.refreshItemTTL(found.id);
       }
 
+      const jsonDoc = found.value;
       return {
         value: jsonDoc.value,
         key: jsonDoc.key,
@@ -527,22 +573,14 @@ export class RedisStore {
     const now = Date.now() * 1000000 + Math.floor(performance.now() * 1000); // Microseconds + nanoseconds component
     let createdAt = now; // Will be overridden if document exists
 
-    // Delete existing document if it exists
-    // For TEXT fields, we need to match all tokens (split by dots and hyphens)
-    const tokens = prefix.split(/[.-]/).filter((t) => t.length > 0);
-    const prefixQuery =
-      tokens.length > 0 ? `@prefix:(${tokens.join(" ")})` : "*";
-
-    // For TAG fields in curly braces, escape special characters
-    const escapedKey = this.escapeTagValue(key);
-    const existingQuery = `(${prefixQuery}) (@key:{${escapedKey}})`;
+    // Replace the document already at this exact namespace and key, if any.
+    // Taking the first hit of a token query instead is what allowed a write
+    // to delete a document belonging to a different namespace.
     try {
-      const existing = await this.client.ft.search("store", existingQuery, {
-        LIMIT: { from: 0, size: 1 },
-      });
+      const existing = await this.findDocument(prefix, key);
 
-      if (existing && existing.documents && existing.documents.length > 0) {
-        const oldDocId = existing.documents[0].id;
+      if (existing) {
+        const oldDocId = existing.id;
         // Preserve the original created_at timestamp
         const existingDoc = await this.client.json.get(oldDocId);
         if (
@@ -651,6 +689,11 @@ export class RedisStore {
       similarityThreshold?: number;
     }
   ): Promise<SearchItem[]> {
+    // An empty prefix means "everything" here, but any other namespace this
+    // store could not have written finds nothing -- searching `["a.b"]`
+    // would otherwise reach whatever `["a","b"]` holds.
+    if (namespacePrefix.length > 0 && !this.isValidNamespace(namespacePrefix))
+      return [];
     const prefix = namespacePrefix.join(".");
     const limit = options?.limit || 10;
     const offset = options?.offset || 0;
@@ -661,78 +704,99 @@ export class RedisStore {
 
       // Build KNN query
       // For prefix search, use wildcard since we want to match any document starting with this prefix
-      const queryStr = prefix ? `@prefix:${prefix.split(/[.-]/)[0]}*` : "*";
+      const queryStr = this.namespaceTerms(prefix);
       const vectorBytes = Buffer.from(new Float32Array(embedding).buffer);
+      // KNN returns only the `k` nearest, and rejecting a foreign namespace
+      // afterwards cannot be recovered by paging, so ask for the whole page
+      // rather than one page's worth. `collect` is retried once at a larger
+      // `k` if too few of the nearest turn out to belong to the caller.
+      const wanted = offset + limit;
 
       try {
-        // Use KNN query with proper syntax
-        const results = await this.client.ft.search(
-          "store_vectors",
-          `(${queryStr})=>[KNN ${limit} @embedding $BLOB]`,
-          {
-            PARAMS: {
-              BLOB: vectorBytes,
-            },
-            DIALECT: 2,
-            LIMIT: { from: offset, size: limit },
-            RETURN: ["prefix", "key", "__embedding_score"],
-          }
-        );
+        const collect = async (query: string, k: number) => {
+          const results = await this.client.ft.search(
+            "store_vectors",
+            `(${query})=>[KNN ${k} @embedding $BLOB]`,
+            {
+              PARAMS: {
+                BLOB: vectorBytes,
+              },
+              DIALECT: 2,
+              LIMIT: { from: 0, size: k },
+              RETURN: ["prefix", "key", "__embedding_score"],
+            }
+          );
 
-        // Get matching store documents
-        const items: SearchItem[] = [];
-        for (const doc of results.documents) {
-          const docUuid = doc.id.split(":").pop();
-          const storeKey = `${STORE_PREFIX}${REDIS_KEY_SEPARATOR}${docUuid}`;
+          // Get matching store documents
+          const items: SearchItem[] = [];
+          for (const doc of results.documents) {
+            const docUuid = doc.id.split(":").pop();
+            const storeKey = `${STORE_PREFIX}${REDIS_KEY_SEPARATOR}${docUuid}`;
 
-          const storeDoc = (await this.client.json.get(
-            storeKey
-          )) as StoreDocument | null;
-          if (storeDoc) {
-            // Apply advanced filter if provided
-            if (options.filter) {
-              if (
-                !FilterBuilder.matchesFilter(
-                  storeDoc.value || {},
-                  options.filter
-                )
-              ) {
+            const storeDoc = (await this.client.json.get(
+              storeKey
+            )) as StoreDocument | null;
+            if (storeDoc && isWithinNamespace(storeDoc.prefix, prefix)) {
+              // Apply advanced filter if provided
+              if (options.filter) {
+                if (
+                  !FilterBuilder.matchesFilter(
+                    storeDoc.value || {},
+                    options.filter
+                  )
+                ) {
+                  continue;
+                }
+              }
+
+              // Refresh TTL if requested
+              if (options.refreshTTL) {
+                await this.refreshItemTTL(storeKey);
+                await this.refreshItemTTL(doc.id);
+              }
+
+              const score = (doc.value as any)?.__embedding_score
+                ? this.calculateSimilarityScore(
+                    parseFloat((doc.value as any).__embedding_score as string)
+                  )
+                : 0;
+
+              // Apply similarity threshold if specified
+              const threshold =
+                options.similarityThreshold ??
+                this.indexConfig?.similarityThreshold;
+              if (threshold !== undefined && score < threshold) {
                 continue;
               }
+
+              items.push({
+                value: storeDoc.value,
+                key: storeDoc.key,
+                namespace: storeDoc.prefix.split("."),
+                created_at: new Date(storeDoc.created_at / 1000000),
+                updated_at: new Date(storeDoc.updated_at / 1000000),
+                score,
+              });
             }
-
-            // Refresh TTL if requested
-            if (options.refreshTTL) {
-              await this.refreshItemTTL(storeKey);
-              await this.refreshItemTTL(doc.id);
-            }
-
-            const score = (doc.value as any)?.__embedding_score
-              ? this.calculateSimilarityScore(
-                  parseFloat((doc.value as any).__embedding_score as string)
-                )
-              : 0;
-
-            // Apply similarity threshold if specified
-            const threshold =
-              options.similarityThreshold ??
-              this.indexConfig?.similarityThreshold;
-            if (threshold !== undefined && score < threshold) {
-              continue;
-            }
-
-            items.push({
-              value: storeDoc.value,
-              key: storeDoc.key,
-              namespace: storeDoc.prefix.split("."),
-              created_at: new Date(storeDoc.created_at / 1000000),
-              updated_at: new Date(storeDoc.updated_at / 1000000),
-              score,
-            });
           }
-        }
 
-        return items;
+          return items;
+        };
+
+        let items = await collect(
+          queryStr,
+          Math.max(wanted, CANDIDATE_PAGE_SIZE)
+        );
+        // Too few of the nearest belonged to the caller: look further out.
+        if (items.length < wanted) {
+          items = await collect(queryStr, KNN_RETRY_LIMIT);
+        }
+        // Still nothing, which may mean the narrowing missed rather than the
+        // namespace being empty. Drop it and look once more.
+        if (items.length === 0 && queryStr !== "*") {
+          items = await collect("*", KNN_RETRY_LIMIT);
+        }
+        return items.slice(offset, offset + limit);
       } catch (error: any) {
         if (error.message?.includes("no such index")) {
           return [];
@@ -742,50 +806,69 @@ export class RedisStore {
     }
 
     // Regular search without vectors
-    let queryStr = "*";
-    if (prefix) {
-      // For prefix search, we need to match all tokens from the namespace prefix
-      const tokens = prefix.split(/[.-]/).filter((t) => t.length > 0);
-      if (tokens.length > 0) {
-        // Match all tokens to ensure we get the right prefix
-        queryStr = `@prefix:(${tokens.join(" ")})`;
-      }
-    }
+    const queryStr = this.namespaceTerms(prefix);
 
+    // Confirming the namespace has to happen before the page is cut, or a
+    // foreign namespace consumes a slot the caller never sees refilled.
+    const wanted = offset + limit;
     try {
-      const results = await this.client.ft.search("store", queryStr, {
-        LIMIT: { from: offset, size: limit },
-        SORTBY: { BY: "created_at", DIRECTION: "DESC" },
-      });
+      const collect = async (query: string) => {
+        const items: SearchItem[] = [];
+        for (let from = 0; ; from += CANDIDATE_PAGE_SIZE) {
+          const results = await this.client.ft.search("store", query, {
+            LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
+            SORTBY: { BY: "created_at", DIRECTION: "DESC" },
+          });
 
-      const items: SearchItem[] = [];
-      for (const doc of results.documents) {
-        const jsonDoc = doc.value as unknown as StoreDocument;
+          for (const doc of results.documents) {
+            const jsonDoc = doc.value as unknown as StoreDocument;
+            if (!isWithinNamespace(jsonDoc.prefix, prefix)) {
+              continue;
+            }
 
-        // Apply advanced filter
-        if (options?.filter) {
+            // Apply advanced filter
+            if (options?.filter) {
+              if (
+                !FilterBuilder.matchesFilter(
+                  jsonDoc.value || {},
+                  options.filter
+                )
+              ) {
+                continue;
+              }
+            }
+
+            // Refresh TTL if requested
+            if (options?.refreshTTL) {
+              await this.refreshItemTTL(doc.id);
+            }
+
+            items.push({
+              value: jsonDoc.value,
+              key: jsonDoc.key,
+              namespace: jsonDoc.prefix.split("."),
+              created_at: new Date(jsonDoc.created_at / 1000000),
+              updated_at: new Date(jsonDoc.updated_at / 1000000),
+            });
+          }
+
           if (
-            !FilterBuilder.matchesFilter(jsonDoc.value || {}, options.filter)
+            items.length >= wanted ||
+            results.documents.length === 0 ||
+            from + results.documents.length >= results.total
           ) {
-            continue;
+            break;
           }
         }
+        return items;
+      };
 
-        // Refresh TTL if requested
-        if (options?.refreshTTL) {
-          await this.refreshItemTTL(doc.id);
-        }
-
-        items.push({
-          value: jsonDoc.value,
-          key: jsonDoc.key,
-          namespace: jsonDoc.prefix.split("."),
-          created_at: new Date(jsonDoc.created_at / 1000000),
-          updated_at: new Date(jsonDoc.updated_at / 1000000),
-        });
-      }
-
-      return items;
+      let items = await collect(queryStr);
+      // As in `findDocument`: an empty result can mean an empty namespace or
+      // a term that was never indexed under the spelling we derived. Widen
+      // rather than believe it -- the scan only runs over what was empty.
+      if (items.length === 0 && queryStr !== "*") items = await collect("*");
+      return items.slice(offset, offset + limit);
     } catch (error: any) {
       if (error.message?.includes("no such index")) {
         return [];
@@ -997,37 +1080,42 @@ export class RedisStore {
     return stats;
   }
 
-  private validateNamespace(namespace: string[]): void {
-    if (namespace.length === 0) {
-      throw new InvalidNamespaceError("Namespace cannot be empty.");
-    }
+  /**
+   * Why `namespace` is not one this store could hold, or undefined when it
+   * is fine. One statement of the rules, read two ways: `put` raises, reads
+   * come back empty.
+   */
+  private namespaceProblem(namespace: string[]): string | undefined {
+    if (namespace.length === 0) return "Namespace cannot be empty.";
     for (const label of namespace) {
       // Runtime check for JavaScript users (TypeScript already ensures this)
-      // This check is for runtime safety when called from JavaScript
       // noinspection SuspiciousTypeOfGuard
-      if (typeof label !== "string") {
-        throw new InvalidNamespaceError(
-          `Invalid namespace label '${String(
-            label
-          )}' found in ${namespace}. Namespace labels must be strings.`
-        );
-      }
-      if (label.includes(".")) {
-        throw new InvalidNamespaceError(
-          `Invalid namespace label '${label}' found in ${namespace}. Namespace labels cannot contain periods ('.').`
-        );
-      }
-      if (label === "") {
-        throw new InvalidNamespaceError(
-          `Namespace labels cannot be empty strings. Got ${label} in ${namespace}`
-        );
-      }
+      if (typeof label !== "string")
+        return `Invalid namespace label '${String(
+          label
+        )}' found in ${namespace}. Namespace labels must be strings.`;
+      if (label.includes("."))
+        return `Invalid namespace label '${label}' found in ${namespace}. Namespace labels cannot contain periods ('.').`;
+      if (label === "")
+        return `Namespace labels cannot be empty strings. Got ${label} in ${namespace}`;
     }
-    if (namespace[0] === "langgraph") {
-      throw new InvalidNamespaceError(
-        `Root label for namespace cannot be "langgraph". Got: ${namespace}`
-      );
-    }
+    if (namespace[0] === "langgraph")
+      return `Root label for namespace cannot be "langgraph". Got: ${namespace}`;
+    return undefined;
+  }
+
+  /**
+   * Whether a namespace is one this store could have written. Reads use this
+   * so that asking for an impossible namespace finds nothing rather than
+   * raising; `put` still throws, as it always has.
+   */
+  private isValidNamespace(namespace: string[]): boolean {
+    return this.namespaceProblem(namespace) === undefined;
+  }
+
+  private validateNamespace(namespace: string[]): void {
+    const problem = this.namespaceProblem(namespace);
+    if (problem !== undefined) throw new InvalidNamespaceError(problem);
   }
 
   private async refreshItemTTL(docId: string): Promise<void> {
