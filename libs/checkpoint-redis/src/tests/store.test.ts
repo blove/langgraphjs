@@ -253,12 +253,30 @@ describe("vector search isolation", () => {
   });
 });
 
-describe("setup and error handling", () => {
-  it("never alters the index schema", async () => {
+describe("exact namespace field", () => {
+  it("alters an existing index to add the exact namespace field", async () => {
     const client = createStubClient();
     await new RedisStore(client).setup();
-    expect(client.ft.alter).not.toHaveBeenCalled();
+    expect(client.ft.alter).toHaveBeenCalledWith(
+      "store",
+      expect.objectContaining({
+        "$.prefix": expect.objectContaining({
+          type: "TAG",
+          AS: "prefix_exact",
+          CASESENSITIVE: true,
+        }),
+      })
+    );
   });
+
+  it("continues when the alter is refused", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.alter).mockRejectedValue(new Error("NOPERM"));
+    await expect(new RedisStore(client).setup()).resolves.toBeUndefined();
+  });
+});
+
+describe("setup and error handling", () => {
 
   it("allows denied creation only when the existing index is usable", async () => {
     const client = createStubClient();

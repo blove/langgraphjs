@@ -270,6 +270,14 @@ const REDIS_KEY_SEPARATOR = ":";
 const STORE_PREFIX = "store";
 const STORE_VECTOR_PREFIX = "store_vectors";
 
+/**
+ * Exact, case-sensitive view of the same `$.prefix` value the `prefix` TEXT
+ * field indexes. A schema is keyed by path, so one path cannot carry two
+ * fields in a single FT.CREATE -- this one is added by FT.ALTER afterwards,
+ * for new and existing indexes alike.
+ */
+const EXACT_NAMESPACE_FIELD = "prefix_exact";
+
 const SCHEMAS = [
   {
     index: "store",
@@ -447,6 +455,29 @@ export class RedisStore {
     }
   }
 
+  /**
+   * Add the exact namespace field to `index` if it is not already there.
+   *
+   * FT.ALTER reindexes the documents already stored, so nothing has to be
+   * migrated or rewritten. A refusal is not fatal -- an ACL without ALTER, a
+   * server too old for it, or another client having added it first all leave
+   * the store working through the matching it used before. Which of the two
+   * is in force is decided by the probe, not by this call.
+   */
+  private async addExactNamespaceField(index: string): Promise<void> {
+    try {
+      await this.client.ft.alter(index, {
+        "$.prefix": {
+          type: "TAG",
+          AS: EXACT_NAMESPACE_FIELD,
+          CASESENSITIVE: true,
+        },
+      } as any);
+    } catch {
+      // Deliberately ignored; `probeExactNamespaceField` decides what is used.
+    }
+  }
+
   async setup(): Promise<void> {
     // Create store index
     await this.ensureIndex(
@@ -454,6 +485,7 @@ export class RedisStore {
       SCHEMAS[0].schema as Record<string, unknown>,
       SCHEMAS[0].prefix
     );
+    await this.addExactNamespaceField(SCHEMAS[0].index);
 
     // Create vector index if configured
     if (this.indexConfig) {
@@ -487,6 +519,7 @@ export class RedisStore {
       };
 
       await this.ensureIndex(SCHEMAS[1].index, vectorSchema, SCHEMAS[1].prefix);
+      await this.addExactNamespaceField(SCHEMAS[1].index);
     }
   }
 
