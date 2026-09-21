@@ -509,8 +509,6 @@ export class RedisStore {
    * Every omission only widens the candidate set. Narrowing is an optimisation
    * here; callers confirm the exact namespace on the documents they read, and
    * that check is what actually keeps namespaces apart.
-   *
-   * See benchmarks/tokenizer-probe.ts for the measurements behind this.
    */
   private namespaceCandidateQuery(prefix: string): string {
     const terms = [];
