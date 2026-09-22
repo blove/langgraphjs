@@ -343,7 +343,16 @@ const SCHEMAS = [
 const CANDIDATE_PAGE_SIZE = 100;
 const KNN_RETRY_LIMIT = 1000;
 
-function isWithinNamespace(found: string, prefix: string): boolean {
+/**
+ * Whether `found` names the requested namespace or one nested inside it.
+ *
+ * Every isolation guarantee in this package reduces to this predicate: the
+ * indexed query only chooses which documents are considered, and an
+ * over-broad candidate set is harmless so long as this holds. The trailing
+ * "." is what makes it a segment boundary rather than a string prefix --
+ * without it `tenant.a` would contain `tenant.ab`, which is the bug.
+ */
+export function isWithinNamespace(found: string, prefix: string): boolean {
   return prefix === "" || found === prefix || found.startsWith(`${prefix}.`);
 }
 
@@ -478,17 +487,28 @@ export class RedisStore {
 
   private namespaceTerms(prefix: string): string {
     const terms = prefix
-      .split(/[^a-zA-Z0-9_-￿]+/)
+      .split(/[^a-zA-Z0-9_\u0080-\uffff]+/)
       .filter((term) => term !== "");
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
   }
 
+  /**
+   * Page through the documents `narrowed` selects, keeping the ones `keep`
+   * accepts until `wanted` of them are found.
+   *
+   * `keep` decides membership only -- it must not act on what it accepts, so
+   * that the caller can tell "which documents" apart from "what to do with
+   * them". Finding nothing is not proof that nothing is there: a term derived
+   * from a label may never have been indexed under that spelling, so an empty
+   * result is retried once against `widened`. Pass `undefined` for `widened`
+   * when the narrowing is exact and so cannot miss.
+   */
   private async collectCandidates<T>(
     narrowed: string,
-    widened: string,
+    widened: string | undefined,
     wanted: number,
-    searchOptions: Record<string, unknown>,
-    keep: (value: StoreDocument, id: string) => Promise<T | undefined>
+    keep: (value: StoreDocument, id: string) => T | undefined,
+    searchOptions: Record<string, unknown> = {}
   ): Promise<T[]> {
     const run = async (query: string) => {
       const kept: T[] = [];
@@ -498,10 +518,7 @@ export class RedisStore {
           LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
         });
         for (const doc of results.documents) {
-          const value = await keep(
-            doc.value as unknown as StoreDocument,
-            doc.id
-          );
+          const value = keep(doc.value as unknown as StoreDocument, doc.id);
           if (value !== undefined) kept.push(value);
           if (kept.length >= wanted) return kept;
         }
@@ -514,7 +531,8 @@ export class RedisStore {
     };
 
     const kept = await run(narrowed);
-    if (kept.length > 0 || narrowed === widened) return kept;
+    if (kept.length > 0 || widened === undefined || narrowed === widened)
+      return kept;
     return run(widened);
   }
 
@@ -527,17 +545,16 @@ export class RedisStore {
     const candidates = this.exactNamespaceAvailable
       ? `@${EXACT_NAMESPACE_FIELD}:{${this.escapeTagValue(prefix)}}`
       : this.namespaceTerms(prefix);
-    const withKey = (candidateQuery: string) =>
-      keyFilter === undefined
-        ? candidateQuery
-        : `(${candidateQuery}) (${keyFilter})`;
+    const narrowed =
+      keyFilter === undefined ? candidates : `(${candidates}) (${keyFilter})`;
 
     const [found] = await this.collectCandidates(
-      withKey(candidates),
-      this.exactNamespaceAvailable ? withKey(candidates) : (keyFilter ?? "*"),
+      narrowed,
+      // An exact tag names the namespace outright, so there is nothing a
+      // wider query could turn up that this one missed.
+      this.exactNamespaceAvailable ? undefined : (keyFilter ?? "*"),
       1,
-      {},
-      async (value, id) =>
+      (value, id) =>
         value.prefix === prefix && value.key === key ? { id, value } : undefined
     );
     return found;
@@ -788,10 +805,10 @@ export class RedisStore {
           queryStr,
           Math.max(wanted, CANDIDATE_PAGE_SIZE)
         );
+        // Too few of the nearest belonged to the caller: either the namespace
+        // is sparse among the vectors, or the narrowing missed it. Looking
+        // further out with no narrowing at all covers both.
         if (items.length < wanted) {
-          items = await collect(queryStr, KNN_RETRY_LIMIT);
-        }
-        if (items.length < wanted && queryStr !== "*") {
           items = await collect("*", KNN_RETRY_LIMIT);
         }
         return items.slice(offset, offset + limit);
@@ -808,29 +825,33 @@ export class RedisStore {
     // caller never sees refilled.
     const queryStr = this.namespaceTerms(prefix);
     try {
-      const items = await this.collectCandidates(
+      const found = await this.collectCandidates(
         queryStr,
         "*",
         offset + limit,
-        { SORTBY: { BY: "created_at", DIRECTION: "DESC" } },
-        async (jsonDoc, id) => {
+        (jsonDoc, id) => {
           if (!isWithinNamespace(jsonDoc.prefix, prefix)) return undefined;
           if (
             options?.filter &&
             !FilterBuilder.matchesFilter(jsonDoc.value || {}, options.filter)
           )
             return undefined;
-          if (options?.refreshTTL) await this.refreshItemTTL(id);
           return {
-            value: jsonDoc.value,
-            key: jsonDoc.key,
-            namespace: jsonDoc.prefix.split("."),
-            created_at: new Date(jsonDoc.created_at / 1000000),
-            updated_at: new Date(jsonDoc.updated_at / 1000000),
+            id,
+            item: {
+              value: jsonDoc.value,
+              key: jsonDoc.key,
+              namespace: jsonDoc.prefix.split("."),
+              created_at: new Date(jsonDoc.created_at / 1000000),
+              updated_at: new Date(jsonDoc.updated_at / 1000000),
+            },
           };
-        }
+        },
+        { SORTBY: { BY: "created_at", DIRECTION: "DESC" } }
       );
-      return items.slice(offset, offset + limit);
+      if (options?.refreshTTL)
+        for (const { id } of found) await this.refreshItemTTL(id);
+      return found.slice(offset, offset + limit).map(({ item }) => item);
     } catch (error) {
       if (errorIncludes(error, "no such index")) {
         return [];
