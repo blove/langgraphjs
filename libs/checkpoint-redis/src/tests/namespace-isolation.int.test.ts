@@ -147,3 +147,76 @@ it("finds a namespace whose every label is a RediSearch stopword", async () => {
   expect((await store.get(["a", "is"], "stop"))?.value).toEqual({ v: 1 });
   expect((await store.search(["a", "is"])).map((i) => i.key)).toEqual(["stop"]);
 });
+
+it("does not fetch the document behind a foreign neighbour", async () => {
+  // Against real Redis: every vector belongs to another namespace, so the
+  // search must answer from the neighbours' own metadata without reading a
+  // single document. Fetching first and rejecting after is what turned one
+  // search into a thousand round trips.
+  const reads = vi.spyOn(container.client.json, "get");
+  const items = await store.search(["absent", "namespace"], {
+    query: "hello",
+    limit: 10,
+  });
+  const fetched = reads.mock.calls.filter(([key]) =>
+    String(key).startsWith("store:")
+  );
+  reads.mockRestore();
+
+  expect(items).toEqual([]);
+  expect(fetched).toEqual([]);
+});
+
+it("fetches no more documents than the caller asked for", async () => {
+  const reads = vi.spyOn(container.client.json, "get");
+  const items = await store.search(["tenant", "a"], {
+    query: "hello",
+    limit: 1,
+  });
+  const fetched = reads.mock.calls.filter(([key]) =>
+    String(key).startsWith("store:")
+  );
+  reads.mockRestore();
+
+  expect(items).toHaveLength(1);
+  expect(items[0].namespace[0]).toBe("tenant");
+  expect(fetched.length).toBeLessThanOrEqual(2);
+});
+
+it("confirms an empty namespace without a second pass over the store", async () => {
+  // Both terms are indexed -- "tenant.a.notes" carries them -- so the
+  // narrowing matches, yet nothing lives under "tenant.notes" itself. That
+  // is a final answer, not a miss, and must not be re-asked against "*".
+  const searches = vi.spyOn(container.client.ft, "search");
+  const items = await store.search(["tenant", "notes"], { limit: 10 });
+  const queries = searches.mock.calls.map(([, query]) => String(query));
+  searches.mockRestore();
+
+  expect(items).toEqual([]);
+  expect(queries).toContain("@prefix:(tenant notes)");
+  expect(queries).not.toContain("*");
+});
+
+it("refreshes the TTL of the page returned, not of the offset", async () => {
+  const ttlStore = new RedisStore(container.client, {
+    ttl: { defaultTTL: 10, refreshOnRead: true },
+  });
+  for (let i = 0; i < 6; i++)
+    await ttlStore.put(["ttl", "scope"], `k${i}`, { i });
+  // Clear every expiry, then read past an offset.
+  const keys = await container.client.keys("store:*");
+  for (const key of keys) await container.client.persist(key);
+
+  const page = await ttlStore.search(["ttl", "scope"], {
+    offset: 4,
+    limit: 2,
+    refreshTTL: true,
+  });
+  expect(page).toHaveLength(2);
+
+  let withTTL = 0;
+  for (const key of await container.client.keys("store:*"))
+    if ((await container.client.ttl(key)) > 0) withTTL += 1;
+  // Exactly the two handed back, not the four skipped to reach them.
+  expect(withTTL).toBe(2);
+});
