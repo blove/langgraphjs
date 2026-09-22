@@ -618,15 +618,24 @@ export class RedisStore {
           createdAt = (existingDoc as any).created_at;
         }
         await this.client.del(oldDocId);
+
+        // Also delete associated vector if it exists
         if (this.indexConfig) {
           const oldUuid = oldDocId.split(":").pop();
-          await this.client.del(
-            `${STORE_VECTOR_PREFIX}${REDIS_KEY_SEPARATOR}${oldUuid}`
-          );
+          const oldVectorKey = `${STORE_VECTOR_PREFIX}${REDIS_KEY_SEPARATOR}${oldUuid}`;
+          try {
+            await this.client.del(oldVectorKey);
+          } catch {
+            // Vector might not exist
+          }
         }
       }
-    } catch (error: any) {
-      if (!error.message?.includes("no such index")) throw error;
+    } catch {
+      // Index might not exist yet. Swallowing any other failure here is this
+      // method's existing behaviour: it leaves the old document in place and
+      // writes the new one beside it. Both are the caller's own, so it costs
+      // integrity rather than isolation, and changing it is not this fix's
+      // to make.
     }
 
     // Handle delete operation

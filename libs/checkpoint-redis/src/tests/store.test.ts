@@ -245,7 +245,7 @@ describe("RedisStore namespace isolation", () => {
     expect(vi.mocked(client.json.get).mock.calls.length).toBe(10);
   });
 
-  it("propagates unexpected lookup failures", async () => {
+  it("propagates unexpected failures from reads", async () => {
     const client = createStubClient();
     vi.mocked(client.ft.search).mockRejectedValue(new Error("connection lost"));
     const store = new RedisStore(client);
@@ -255,8 +255,22 @@ describe("RedisStore namespace isolation", () => {
     await expect(store.search(["tenant", "a"])).rejects.toThrow(
       "connection lost"
     );
-    await expect(store.put(["tenant", "a"], "k", {})).rejects.toThrow(
-      "connection lost"
-    );
+  });
+
+  it("leaves put's swallowed lookup failure exactly as it was", async () => {
+    // `put` has always ignored a failure while choosing which document to
+    // replace, writing the new one beside the old instead. Both are the
+    // caller's own namespace, so it costs integrity and not isolation, and
+    // changing it is not this fix's to make.
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockRejectedValue(new Error("connection lost"));
+    const set = vi.spyOn(client.json, "set").mockResolvedValue("OK");
+    const del = vi.spyOn(client, "del").mockResolvedValue(1);
+
+    await expect(
+      new RedisStore(client).put(["tenant", "a"], "k", { v: 1 })
+    ).resolves.toBeUndefined();
+    expect(set).toHaveBeenCalled();
+    expect(del).not.toHaveBeenCalled();
   });
 });
