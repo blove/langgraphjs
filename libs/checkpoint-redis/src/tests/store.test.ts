@@ -15,6 +15,44 @@ function doc(prefix: string, key: string, id = `store:${prefix}:${key}`) {
   };
 }
 
+const VECTOR_CONFIG = {
+  index: { dims: 3, embed: { embedDocuments: async () => [[1, 2, 3]] } },
+} as any;
+
+/** A client whose vector index returns `k` neighbours in the given namespace. */
+function vectorClient(namespaceOf: (i: number) => string) {
+  const client = createClient();
+  vi.spyOn(client.ft, "search").mockImplementation((async (
+    index: string,
+    query: string
+  ) => {
+    if (index !== "store_vectors") return { total: 0, documents: [] };
+    const k = Number(/KNN (\d+)/.exec(query)?.[1] ?? 10);
+    return {
+      total: k,
+      documents: Array.from({ length: k }, (_, i) => ({
+        id: `store_vectors:u${i}`,
+        value: {
+          prefix: namespaceOf(i),
+          key: `k${i}`,
+          __embedding_score: "0.1",
+        },
+      })),
+    };
+  }) as any);
+  vi.spyOn(client.json, "get").mockImplementation((async (key: string) => {
+    const i = Number(key.split("u")[1]);
+    return {
+      prefix: namespaceOf(i),
+      key: `k${i}`,
+      value: {},
+      created_at: 1,
+      updated_at: 1,
+    };
+  }) as any);
+  return client;
+}
+
 describe("namespace boundaries", () => {
   // Every isolation guarantee in this package reduces to this predicate, and
   // the indexed query only chooses which documents it runs over. Weakening it
@@ -70,10 +108,13 @@ describe("RedisStore namespace isolation", () => {
       .mockResolvedValueOnce({ total: 150, documents: [doc("tenant.a", "k")] });
     const item = await new RedisStore(client).get(["tenant", "a"], "k");
     expect(item?.namespace).toEqual(["tenant", "a"]);
-    // Resume from what was actually read, not from what was asked for, and
-    // widen the page so a poorly narrowed namespace costs log-many trips.
+    // A lookup asks for the one document it wants, then doubles: it resumes
+    // from what was actually read, not from what it asked for.
+    expect(vi.mocked(client.ft.search).mock.calls[0][2]).toMatchObject({
+      LIMIT: { from: 0, size: 1 },
+    });
     expect(vi.mocked(client.ft.search).mock.calls[1][2]).toMatchObject({
-      LIMIT: { from: 1, size: 200 },
+      LIMIT: { from: 1, size: 2 },
     });
   });
 
@@ -157,6 +198,29 @@ describe("RedisStore namespace isolation", () => {
     expect([...new Set(refreshed)]).toEqual(
       Array.from({ length: 10 }, (_, i) => `store:tenant.a:k${100 + i}`)
     );
+  });
+
+  it("never fetches a document behind a foreign neighbour", async () => {
+    // The vector index carries the namespace, so a neighbour that is not
+    // the caller's costs nothing: rejecting it after a json.get is what
+    // turned one search into a thousand round trips.
+    const client = vectorClient(() => "other.ns");
+    const items = await new RedisStore(client, VECTOR_CONFIG).search(
+      ["tenant", "a"],
+      { query: "hello", limit: 10 }
+    );
+    expect(items).toEqual([]);
+    expect(client.json.get).not.toHaveBeenCalled();
+  });
+
+  it("fetches only as many documents as the caller asked for", async () => {
+    const client = vectorClient(() => "tenant.a");
+    const items = await new RedisStore(client, VECTOR_CONFIG).search(
+      ["tenant", "a"],
+      { query: "hello", limit: 10 }
+    );
+    expect(items).toHaveLength(10);
+    expect(vi.mocked(client.json.get).mock.calls.length).toBe(10);
   });
 
   it("propagates unexpected lookup failures", async () => {

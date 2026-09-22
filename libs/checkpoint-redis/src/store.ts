@@ -340,17 +340,14 @@ const SCHEMAS = [
 ];
 
 /**
- * Documents read per page while looking for ones in the caller's namespace.
+ * Most documents read in one page while looking for the caller's namespace.
  *
- * The page doubles up to `CANDIDATE_PAGE_MAX`, so a namespace the query
- * narrows well is answered in one small round trip, while one it narrows
- * poorly costs a trip per `CANDIDATE_PAGE_MAX` documents rather than per
- * hundred. Reading 100k candidates takes ~100 trips instead of ~1000.
+ * A page starts at what the caller asked for and doubles up to this, so a
+ * namespace the query narrows well is answered in a single small read, while
+ * one it narrows poorly costs a round trip per thousand documents rather
+ * than per ten.
  */
-const CANDIDATE_PAGE_SIZE = 100;
 const CANDIDATE_PAGE_MAX = 1000;
-
-const KNN_RETRY_LIMIT = 1000;
 
 /**
  * Whether `found` names the requested namespace or one nested inside it.
@@ -361,6 +358,12 @@ const KNN_RETRY_LIMIT = 1000;
  * "." is what makes it a segment boundary rather than a string prefix --
  * without it `tenant.a` would contain `tenant.ab`, which is the bug.
  */
+/** A stored document and the Redis key it lives under. */
+interface StoreCandidate {
+  id: string;
+  value: StoreDocument;
+}
+
 export function isWithinNamespace(found: string, prefix: string): boolean {
   return prefix === "" || found === prefix || found.startsWith(`${prefix}.`);
 }
@@ -480,25 +483,25 @@ export class RedisStore {
    * Page through the documents `narrowed` selects, keeping the ones `keep`
    * accepts until `wanted` of them are found.
    *
-   * `keep` decides membership only -- it must not act on what it accepts, so
-   * that the caller can tell "which documents" apart from "what to do with
-   * them". Finding nothing is not proof that nothing is there: every term a
-   * label yields may be a RediSearch stopword, leaving a query that matches
-   * nothing at all, so an empty result is retried once against `widened`.
-   * A miss is always total rather than partial -- a nested namespace yields
-   * every term its parent does -- so a non-empty result needs no retry.
+   * `accept` only answers whether a document is one the caller asked for;
+   * what to do with it is the caller's business, after this returns. Finding
+   * nothing is not proof that nothing is there: every term a label yields may
+   * be a RediSearch stopword, leaving a query that matches nothing at all, so
+   * a query that matched nothing is retried once against `widened`. A miss is
+   * always total rather than partial -- a nested namespace yields every term
+   * its parent does -- so a query that matched anything needs no retry.
    */
-  private async collectCandidates<T>(
+  private async collectCandidates(
     narrowed: string,
     widened: string,
     wanted: number,
-    keep: (value: StoreDocument, id: string) => T | undefined,
+    accept: (value: StoreDocument) => boolean,
     searchOptions: Record<string, unknown> = {}
-  ): Promise<T[]> {
+  ): Promise<StoreCandidate[]> {
     const run = async (query: string) => {
-      const kept: T[] = [];
+      const kept: StoreCandidate[] = [];
       let from = 0;
-      let size = CANDIDATE_PAGE_SIZE;
+      let size = Math.max(wanted, 1);
       let matched = 0;
       for (;;) {
         const results = await this.client.ft.search("store", query, {
@@ -507,8 +510,8 @@ export class RedisStore {
         });
         matched = results.total;
         for (const doc of results.documents) {
-          const value = keep(doc.value as unknown as StoreDocument, doc.id);
-          if (value !== undefined) kept.push(value);
+          const value = doc.value as unknown as StoreDocument;
+          if (accept(value)) kept.push({ id: doc.id, value });
           if (kept.length >= wanted) return { kept, matched };
         }
         from += results.documents.length;
@@ -531,7 +534,7 @@ export class RedisStore {
   private async findDocument(
     prefix: string,
     key: string
-  ): Promise<{ id: string; value: StoreDocument } | undefined> {
+  ): Promise<StoreCandidate | undefined> {
     const keyFilter =
       key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
     const candidates = this.namespaceTerms(prefix);
@@ -542,8 +545,7 @@ export class RedisStore {
       narrowed,
       keyFilter ?? "*",
       1,
-      (value, id) =>
-        value.prefix === prefix && value.key === key ? { id, value } : undefined
+      (value) => value.prefix === prefix && value.key === key
     );
     return found;
   }
@@ -712,94 +714,89 @@ export class RedisStore {
 
       const queryStr = this.namespaceTerms(prefix);
       const vectorBytes = Buffer.from(new Float32Array(embedding).buffer);
-      // KNN returns only the `k` nearest, and rejecting a foreign namespace
-      // afterwards cannot be recovered by paging, so ask for the whole page
-      // rather than one page's worth. `collect` is retried once at a larger
-      // `k` if too few of the nearest turn out to belong to the caller.
+      const threshold =
+        options.similarityThreshold ?? this.indexConfig?.similarityThreshold;
       const wanted = offset + limit;
 
       try {
-        const collect = async (query: string, k: number) => {
+        // The vector index carries the namespace and the score, so a
+        // neighbour that is not the caller's, or not similar enough, is
+        // rejected here -- before anything fetches the document it points
+        // at. Only survivors cost a round trip.
+        const nearest = async (query: string, k: number) => {
           const results = await this.client.ft.search(
             "store_vectors",
             `(${query})=>[KNN ${k} @embedding $BLOB]`,
             {
-              PARAMS: {
-                BLOB: vectorBytes,
-              },
+              PARAMS: { BLOB: vectorBytes },
               DIALECT: 2,
               LIMIT: { from: 0, size: k },
               RETURN: ["prefix", "key", "__embedding_score"],
             }
           );
-
-          // Get matching store documents
-          const items: SearchItem[] = [];
-          for (const doc of results.documents) {
-            const docUuid = doc.id.split(":").pop();
-            const storeKey = `${STORE_PREFIX}${REDIS_KEY_SEPARATOR}${docUuid}`;
-
-            const storeDoc = (await this.client.json.get(
-              storeKey
-            )) as StoreDocument | null;
-            if (storeDoc && isWithinNamespace(storeDoc.prefix, prefix)) {
-              // Apply advanced filter if provided
-              if (options.filter) {
-                if (
-                  !FilterBuilder.matchesFilter(
-                    storeDoc.value || {},
-                    options.filter
-                  )
-                ) {
-                  continue;
-                }
-              }
-
-              // Refresh TTL if requested
-              if (options.refreshTTL) {
-                await this.refreshItemTTL(storeKey);
-                await this.refreshItemTTL(doc.id);
-              }
-
-              const score = (doc.value as any)?.__embedding_score
-                ? this.calculateSimilarityScore(
-                    parseFloat((doc.value as any).__embedding_score as string)
-                  )
-                : 0;
-
-              // Apply similarity threshold if specified
-              const threshold =
-                options.similarityThreshold ??
-                this.indexConfig?.similarityThreshold;
-              if (threshold !== undefined && score < threshold) {
-                continue;
-              }
-
-              items.push({
-                value: storeDoc.value,
-                key: storeDoc.key,
-                namespace: storeDoc.prefix.split("."),
-                created_at: new Date(storeDoc.created_at / 1000000),
-                updated_at: new Date(storeDoc.updated_at / 1000000),
-                score,
-              });
-            }
-          }
-
-          return items;
+          return results.documents
+            .map((doc) => {
+              const raw = (doc.value as any)?.__embedding_score;
+              return {
+                id: doc.id,
+                prefix: String((doc.value as any)?.prefix ?? ""),
+                score: raw
+                  ? this.calculateSimilarityScore(parseFloat(raw as string))
+                  : 0,
+              };
+            })
+            .filter(
+              (hit) =>
+                isWithinNamespace(hit.prefix, prefix) &&
+                (threshold === undefined || hit.score >= threshold)
+            );
         };
 
-        let items = await collect(
-          queryStr,
-          Math.max(wanted, CANDIDATE_PAGE_SIZE)
-        );
+        let hits = await nearest(queryStr, Math.max(wanted, 1));
         // Too few of the nearest belonged to the caller: either the namespace
         // is sparse among the vectors, or the narrowing missed it. Looking
-        // further out with no narrowing at all covers both.
-        if (items.length < wanted) {
-          items = await collect("*", KNN_RETRY_LIMIT);
+        // further out with no narrowing at all covers both. KNN cannot page,
+        // and RediSearch refuses a `k` above MAXSEARCHRESULTS, so this widens
+        // to a bounded ceiling rather than doubling until it fits.
+        if (hits.length < wanted) hits = await nearest("*", 1000);
+
+        const found: { hit: (typeof hits)[number]; value: StoreDocument }[] =
+          [];
+        for (const hit of hits) {
+          const storeKey = `${STORE_PREFIX}${REDIS_KEY_SEPARATOR}${hit.id
+            .split(":")
+            .pop()}`;
+          const value = (await this.client.json.get(
+            storeKey
+          )) as StoreDocument | null;
+          // The document, not its vector, is the record of what namespace it
+          // belongs to; a stale vector must not speak for it.
+          if (!value || !isWithinNamespace(value.prefix, prefix)) continue;
+          if (
+            options.filter &&
+            !FilterBuilder.matchesFilter(value.value || {}, options.filter)
+          )
+            continue;
+          found.push({ hit, value });
+          if (found.length >= wanted) break;
         }
-        return items.slice(offset, offset + limit);
+
+        const page = found.slice(offset, offset + limit);
+        if (options.refreshTTL)
+          for (const { hit } of page) {
+            await this.refreshItemTTL(
+              `${STORE_PREFIX}${REDIS_KEY_SEPARATOR}${hit.id.split(":").pop()}`
+            );
+            await this.refreshItemTTL(hit.id);
+          }
+        return page.map(({ hit, value }) => ({
+          value: value.value,
+          key: value.key,
+          namespace: value.prefix.split("."),
+          created_at: new Date(value.created_at / 1000000),
+          updated_at: new Date(value.updated_at / 1000000),
+          score: hit.score,
+        }));
       } catch (error: any) {
         if (errorIncludes(error, "no such index")) {
           return [];
@@ -817,32 +814,25 @@ export class RedisStore {
         queryStr,
         "*",
         offset + limit,
-        (jsonDoc, id) => {
-          if (!isWithinNamespace(jsonDoc.prefix, prefix)) return undefined;
-          if (
-            options?.filter &&
-            !FilterBuilder.matchesFilter(jsonDoc.value || {}, options.filter)
-          )
-            return undefined;
-          return {
-            id,
-            item: {
-              value: jsonDoc.value,
-              key: jsonDoc.key,
-              namespace: jsonDoc.prefix.split("."),
-              created_at: new Date(jsonDoc.created_at / 1000000),
-              updated_at: new Date(jsonDoc.updated_at / 1000000),
-            },
-          };
-        },
+        (jsonDoc) =>
+          isWithinNamespace(jsonDoc.prefix, prefix) &&
+          (!options?.filter ||
+            FilterBuilder.matchesFilter(jsonDoc.value || {}, options.filter)),
         { SORTBY: { BY: "created_at", DIRECTION: "DESC" } }
       );
+
       // Only the page the caller receives; documents skipped by `offset` were
       // never read by anyone and must not have their expiry extended.
       const page = found.slice(offset, offset + limit);
       if (options?.refreshTTL)
         for (const { id } of page) await this.refreshItemTTL(id);
-      return page.map(({ item }) => item);
+      return page.map(({ value }) => ({
+        value: value.value,
+        key: value.key,
+        namespace: value.prefix.split("."),
+        created_at: new Date(value.created_at / 1000000),
+        updated_at: new Date(value.updated_at / 1000000),
+      }));
     } catch (error) {
       if (errorIncludes(error, "no such index")) {
         return [];
