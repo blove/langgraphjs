@@ -340,29 +340,20 @@ const SCHEMAS = [
   },
 ];
 
-/** Documents read per page while looking for an exact namespace match. */
 const CANDIDATE_PAGE_SIZE = 100;
-
-/**
- * Neighbours a vector search asks for on its one retry, when too few of the
- * nearest belonged to the caller's namespace. Bounded rather than doubled
- * until it fits: RediSearch refuses a request above `MAXSEARCHRESULTS`,
- * which would turn a sparse namespace into an error instead of a short page.
- */
 const KNN_RETRY_LIMIT = 1000;
 
-/**
- * Whether `found` names `prefix` itself or a namespace nested inside it.
- *
- * Anchored at segment boundaries, which is the whole point: "tenant.a"
- * contains "tenant.a.notes" but never "tenant.ab", "a.tenant" or "tenant.A".
- * An empty prefix matches everything.
- *
- * RediSearch decides which documents to look at; this decides which of them
- * belong to the caller. Exported so the rule can be tested on its own.
- */
-export function isWithinNamespace(found: string, prefix: string): boolean {
+function isWithinNamespace(found: string, prefix: string): boolean {
   return prefix === "" || found === prefix || found.startsWith(`${prefix}.`);
+}
+
+function errorIncludes(error: unknown, text: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    String(error.message).toLowerCase().includes(text)
+  );
 }
 
 export class RedisStore {
@@ -460,6 +451,7 @@ export class RedisStore {
       }
     }
 
+    this.exactNamespaceAvailable = true;
     for (const index of this.indexConfig
       ? [SCHEMAS[0].index, SCHEMAS[1].index]
       : [SCHEMAS[0].index]) {
@@ -471,33 +463,19 @@ export class RedisStore {
             CASESENSITIVE: true,
           },
         } as any);
-      } catch {
-        // The field already exists or this Redis user cannot alter the index.
+      } catch (error) {
+        if (
+          errorIncludes(error, "noperm") ||
+          errorIncludes(error, "unknown command")
+        ) {
+          this.exactNamespaceAvailable = false;
+        } else if (!errorIncludes(error, "duplicate field in schema")) {
+          throw error;
+        }
       }
-    }
-
-    try {
-      await this.client.ft.search(
-        SCHEMAS[0].index,
-        `@${EXACT_NAMESPACE_FIELD}:{probe}`,
-        { LIMIT: { from: 0, size: 0 } }
-      );
-      this.exactNamespaceAvailable = true;
-    } catch {
-      this.exactNamespaceAvailable = false;
     }
   }
 
-  /**
-   * An indexed query matching a superset of `prefix` and its descendants.
-   *
-   * Terms are restricted to characters that cannot close a query clause.
-   * Namespace labels come from the caller, so a term carrying `(`, `)` or `|`
-   * could rewrite the query -- this makes that impossible by construction
-   * rather than by escaping. It is not a model of how RediSearch tokenises,
-   * and does not need to be: dropping a run only widens the candidate set,
-   * and callers confirm the namespace on the documents they read.
-   */
   private namespaceTerms(prefix: string): string {
     const terms = prefix
       .split(/[^a-zA-Z0-9_-￿]+/)
@@ -505,17 +483,6 @@ export class RedisStore {
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
   }
 
-  /**
-   * Up to `wanted` results `keep` accepts, from the documents `narrowed`
-   * matches, paging until there are enough or Redis is exhausted.
-   *
-   * If nothing survives, the search runs again as `widened`. A narrowed
-   * query that finds nothing cannot be told apart from an empty namespace:
-   * a term read off a label may never have been indexed under that spelling,
-   * because a backslash joins the runs around it and an index defines its
-   * own stopwords. Widening costs a scan only over a result already empty,
-   * and it is what keeps the narrowing from having to be right.
-   */
   private async collectCandidates<T>(
     narrowed: string,
     widened: string,
@@ -551,14 +518,6 @@ export class RedisStore {
     return run(widened);
   }
 
-  /**
-   * The document at exactly `prefix`/`key`, ignoring near matches.
-   *
-   * The indexed query only narrows, so a page can be entirely near misses
-   * and the document being sought can sit on any later page. Taking the
-   * first hit instead is what let a read -- and a `put` choosing what to
-   * replace -- reach another namespace.
-   */
   private async findDocument(
     prefix: string,
     key: string
@@ -589,10 +548,7 @@ export class RedisStore {
     key: string,
     options?: { refreshTTL?: boolean }
   ): Promise<Item | null> {
-    // `["a.b"]` and `["a","b"]` flatten to the same prefix, so reading a
-    // dotted label is itself the cross-namespace read. `put` has rejected
-    // these for several releases; a read of one finds nothing.
-    if (!this.isValidNamespace(namespace)) return null;
+    if (this.namespaceProblem(namespace)) return null;
     const prefix = namespace.join(".");
 
     try {
@@ -611,8 +567,8 @@ export class RedisStore {
         created_at: new Date(jsonDoc.created_at / 1000000),
         updated_at: new Date(jsonDoc.updated_at / 1000000),
       };
-    } catch (error: any) {
-      if (error.message?.includes("no such index")) {
+    } catch (error) {
+      if (errorIncludes(error, "no such index")) {
         return null;
       }
       throw error;
@@ -633,15 +589,10 @@ export class RedisStore {
     const now = Date.now() * 1000000 + Math.floor(performance.now() * 1000); // Microseconds + nanoseconds component
     let createdAt = now; // Will be overridden if document exists
 
-    // Replace the document already at this exact namespace and key, if any.
-    // Taking the first hit of a token query instead is what allowed a write
-    // to delete a document belonging to a different namespace.
     try {
       const existing = await this.findDocument(prefix, key);
-
       if (existing) {
         const oldDocId = existing.id;
-        // Preserve the original created_at timestamp
         const existingDoc = await this.client.json.get(oldDocId);
         if (
           existingDoc &&
@@ -651,20 +602,15 @@ export class RedisStore {
           createdAt = (existingDoc as any).created_at;
         }
         await this.client.del(oldDocId);
-
-        // Also delete associated vector if it exists
         if (this.indexConfig) {
           const oldUuid = oldDocId.split(":").pop();
-          const oldVectorKey = `${STORE_VECTOR_PREFIX}${REDIS_KEY_SEPARATOR}${oldUuid}`;
-          try {
-            await this.client.del(oldVectorKey);
-          } catch {
-            // Vector might not exist
-          }
+          await this.client.del(
+            `${STORE_VECTOR_PREFIX}${REDIS_KEY_SEPARATOR}${oldUuid}`
+          );
         }
       }
-    } catch {
-      // Index might not exist yet
+    } catch (error) {
+      if (!errorIncludes(error, "no such index")) throw error;
     }
 
     // Handle delete operation
@@ -749,10 +695,7 @@ export class RedisStore {
       similarityThreshold?: number;
     }
   ): Promise<SearchItem[]> {
-    // An empty prefix means "everything" here, but any other namespace this
-    // store could not have written finds nothing -- searching `["a.b"]`
-    // would otherwise reach whatever `["a","b"]` holds.
-    if (namespacePrefix.length > 0 && !this.isValidNamespace(namespacePrefix))
+    if (namespacePrefix.length > 0 && this.namespaceProblem(namespacePrefix))
       return [];
     const prefix = namespacePrefix.join(".");
     const limit = options?.limit || 10;
@@ -853,7 +796,7 @@ export class RedisStore {
         }
         return items.slice(offset, offset + limit);
       } catch (error: any) {
-        if (error.message?.includes("no such index")) {
+        if (errorIncludes(error, "no such index")) {
           return [];
         }
         throw error;
@@ -888,8 +831,8 @@ export class RedisStore {
         }
       );
       return items.slice(offset, offset + limit);
-    } catch (error: any) {
-      if (error.message?.includes("no such index")) {
+    } catch (error) {
+      if (errorIncludes(error, "no such index")) {
         return [];
       }
       throw error;
@@ -970,8 +913,8 @@ export class RedisStore {
       }
 
       return namespaces;
-    } catch (error: any) {
-      if (error.message?.includes("no such index")) {
+    } catch (error) {
+      if (errorIncludes(error, "no such index")) {
         return [];
       }
       throw error;
@@ -1090,8 +1033,8 @@ export class RedisStore {
           // Index info might not be available
         }
       }
-    } catch (error: any) {
-      if (!error.message?.includes("no such index")) {
+    } catch (error) {
+      if (!errorIncludes(error, "no such index")) {
         throw error;
       }
     }
@@ -1099,11 +1042,6 @@ export class RedisStore {
     return stats;
   }
 
-  /**
-   * Why `namespace` is not one this store could hold, or undefined when it
-   * is fine. One statement of the rules, read two ways: `put` raises, reads
-   * come back empty.
-   */
   private namespaceProblem(namespace: string[]): string | undefined {
     if (namespace.length === 0) return "Namespace cannot be empty.";
     for (const label of namespace) {
@@ -1121,15 +1059,6 @@ export class RedisStore {
     if (namespace[0] === "langgraph")
       return `Root label for namespace cannot be "langgraph". Got: ${namespace}`;
     return undefined;
-  }
-
-  /**
-   * Whether a namespace is one this store could have written. Reads use this
-   * so that asking for an impossible namespace finds nothing rather than
-   * raising; `put` still throws, as it always has.
-   */
-  private isValidNamespace(namespace: string[]): boolean {
-    return this.namespaceProblem(namespace) === undefined;
   }
 
   private validateNamespace(namespace: string[]): void {
