@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { SchemaFieldTypes, VectorAlgorithms } from "redis";
-import { RedisStore } from "../store.js";
+import {
+  RedisStore,
+  SPLITS_A_TOKEN,
+  termsAreKnowable,
+} from "../store.js";
 import { createRedisContainer } from "./redis-container.js";
 
 let container: Awaited<ReturnType<typeof createRedisContainer>>;
@@ -462,23 +466,22 @@ it("derives terms only for characters RediSearch actually splits on", async () =
   });
   const splits = new Set(found.documents.map((d) => d.id));
 
-  const TERM = /^[0-9A-Za-z_\u0080-\uffff]$/;
-  const UNMODELED = /^[\u0000-\u0008\u000a-\u001f\\\u007f]$/;
   for (const ch of chars) {
     const reallySplits = splits.has(keyOf.get(ch)!);
     const label = JSON.stringify(ch);
-    if (TERM.test(ch)) {
-      // Kept inside a token, so it must not split.
-      expect(reallySplits, `${label} is treated as a term character`).toBe(
-        false
-      );
-    } else if (UNMODELED.test(ch)) {
-      // Skipped precisely because it does not split.
-      expect(reallySplits, `${label} is treated as unmodelable`).toBe(false);
-    } else {
-      // Everything else is relied on to split, which is what makes deriving
-      // terms from a fragment of a label sound.
+    // Checked against what the store actually believes, not a second copy
+    // of it: a character it treats as a separator has to split, and one it
+    // refuses to reason about has to be a character that does not.
+    if (SPLITS_A_TOKEN.includes(ch)) {
       expect(reallySplits, `${label} is relied on to split`).toBe(true);
+    } else {
+      expect(reallySplits, `${label} is assumed not to split`).toBe(false);
+      expect(
+        termsAreKnowable(`aa${ch}bb`),
+        `${label} inside a label is ${
+          termsAreKnowable(`aa${ch}bb`) ? "used" : "skipped"
+        }`
+      ).toBe(/[0-9A-Za-z_\u0080-\uffff]/.test(ch));
     }
   }
 });

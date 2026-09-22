@@ -350,28 +350,35 @@ const SCHEMAS = [
 const CANDIDATE_PAGE_MAX = 1000;
 
 /**
- * Characters RediSearch keeps inside a token: it splits on punctuation and
- * whitespace, and keeps letters, digits, `_` and everything non-ASCII.
- */
-const NOT_INSIDE_A_TOKEN = /[^0-9A-Za-z_\u0080-\uffff]+/;
-
-/**
- * Characters that neither stay inside a token nor split one, so what the
- * index stored for a label containing them cannot be derived: a backslash
- * escapes its neighbour, and the other control characters are swallowed.
- * Tab is not among them -- it splits, like the other whitespace.
- */
-const UNMODELED_IN_LABEL = /[\u0000-\u0008\u000a-\u001f\\\u007f]/;
-
-/**
- * Whether `found` names the requested namespace or one nested inside it.
+ * How RediSearch breaks a stored value into the tokens it indexes: it keeps
+ * letters, digits, `_` and everything non-ASCII inside a token, and splits on
+ * the punctuation and whitespace listed here.
  *
- * Every isolation guarantee in this package reduces to this predicate: the
- * indexed query only chooses which documents are considered, and an
- * over-broad candidate set is harmless so long as this holds. The trailing
- * "." is what makes it a segment boundary rather than a string prefix --
- * without it `tenant.a` would contain `tenant.ab`, which is the bug.
+ * Measured against the engine, not taken from documentation -- the
+ * integration test "derives terms only for characters RediSearch actually
+ * splits on" re-derives all three groups on every run.
  */
+const STAYS_INSIDE_A_TOKEN = /[0-9A-Za-z_\u0080-\uffff]/;
+const BETWEEN_TOKENS = /[^0-9A-Za-z_\u0080-\uffff]+/;
+export const SPLITS_A_TOKEN = " \t!\"#$%&'()*+,-./:;<=>?@[]^`{|}~";
+
+/**
+ * Whether the terms a label contributes can be worked out at all.
+ *
+ * A character that neither stays inside a token nor splits one leaves the
+ * index holding something this cannot predict: a backslash escapes its
+ * neighbour, so `a\\b` is stored as the single token `ab`, and the other
+ * control characters are swallowed. Guessing there does not merely fail to
+ * match -- it names tokens that do not exist, while still matching some
+ * other namespace that happens to have them.
+ */
+export function termsAreKnowable(label: string): boolean {
+  return [...label].every(
+    (character) =>
+      STAYS_INSIDE_A_TOKEN.test(character) || SPLITS_A_TOKEN.includes(character)
+  );
+}
+
 /** A stored document and the Redis key it lives under. */
 interface StoreCandidate {
   id: string;
@@ -500,8 +507,10 @@ export class RedisStore {
   private namespaceTerms(prefix: string): string {
     const terms: string[] = [];
     for (const label of prefix.split(".")) {
-      if (UNMODELED_IN_LABEL.test(label)) continue;
-      for (const term of label.split(NOT_INSIDE_A_TOKEN))
+      if (!termsAreKnowable(label)) continue;
+      // Every character here that is not part of a token is one of the
+      // separators above, so cutting on them recovers what the index stored.
+      for (const term of label.split(BETWEEN_TOKENS))
         if (term !== "") terms.push(term);
     }
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
@@ -532,25 +541,40 @@ export class RedisStore {
   ): Promise<StoreCandidate[]> {
     const run = async (query: string) => {
       const kept: StoreCandidate[] = [];
-      let from = 0;
-      let size = Math.max(wanted, 1);
       let matched = 0;
-      for (;;) {
+      let from = 0;
+      // Ask for what the caller wants, then widen: a namespace the query
+      // narrows well is answered in one small read. The ceiling keeps the
+      // request inside what RediSearch will serve, which rejects a page
+      // larger than MAXSEARCHRESULTS outright.
+      let size = Math.min(Math.max(wanted, 1), CANDIDATE_PAGE_MAX);
+      // Fixed by the first page, so this walks the result set as it stood
+      // when it started. `from` only ever grows, and it is what ends the
+      // loop -- otherwise a writer could keep it running indefinitely.
+      let inTheResultSet = Number.POSITIVE_INFINITY;
+
+      while (from < inTheResultSet) {
         const results = await this.client.ft.search("store", query, {
           ...searchOptions,
           LIMIT: { from, size },
         });
         matched = results.total;
+        if (inTheResultSet === Number.POSITIVE_INFINITY)
+          inTheResultSet = results.total;
+
         for (const doc of results.documents) {
           const value = doc.value as unknown as StoreDocument;
           if (accept(value)) kept.push({ id: doc.id, value });
           if (kept.length >= wanted) return { kept, matched };
         }
+
+        // A short page means the server stopped early -- past the end, or at
+        // its own result ceiling -- and asking again only repeats it.
+        if (results.documents.length === 0) break;
         from += results.documents.length;
-        if (results.documents.length === 0 || from >= results.total)
-          return { kept, matched };
         size = Math.min(size * 2, CANDIDATE_PAGE_MAX);
       }
+      return { kept, matched };
     };
 
     const first = await run(narrowed);
