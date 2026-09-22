@@ -463,10 +463,24 @@ export class RedisStore {
     }
   }
 
+  /**
+   * A query that matches at least every document in `prefix` and below.
+   *
+   * Only a whole label made of characters RediSearch keeps inside a token
+   * can be named. Anything else is skipped rather than taken apart: a
+   * backslash escapes its neighbour, so `a\b` is indexed as the single
+   * token `ab` and a query guessing at `a` and `b` names tokens the index
+   * never stored -- while still matching some *other* namespace that does
+   * have them. Skipping a label only widens the candidate set, which the
+   * namespace check then narrows, so it can cost time but never an answer.
+   *
+   * It is also what keeps a caller's label out of the query grammar: a term
+   * that survives this filter cannot contain `(`, `)` or `|`.
+   */
   private namespaceTerms(prefix: string): string {
     const terms = prefix
-      .split(/[^a-zA-Z0-9_\u0080-\uffff]+/)
-      .filter((term) => term !== "");
+      .split(".")
+      .filter((label) => /^[a-zA-Z0-9_\u0080-\uffff]+$/.test(label));
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
   }
 

@@ -220,3 +220,84 @@ it("refreshes the TTL of the page returned, not of the offset", async () => {
   // Exactly the two handed back, not the four skipped to reach them.
   expect(withTTL).toBe(2);
 });
+
+// Labels a caller can legitimately write that also happen to be RediSearch
+// syntax, whitespace, or tokenizer edge cases. Most reduce to the same terms
+// -- "a b", "a|b", "a\\b", "a(b)" and "a\nb" all tokenize to a and b -- so
+// the narrowed query cannot tell them apart and only verification can.
+const hostileLabels = [
+  "a b",
+  " a",
+  "a\t",
+  "a\\b",
+  "a|b",
+  "{a}",
+  "a\nb",
+  "a(b)",
+  '"a"',
+  "*",
+  "café",
+  "~a",
+];
+
+it("keeps namespaces apart when their labels collide on every term", async () => {
+  for (const [i, label] of hostileLabels.entries())
+    await store.put(["hostile", label], `k${i}`, { label });
+
+  for (const [i, label] of hostileLabels.entries()) {
+    const namespace = ["hostile", label];
+    expect((await store.get(namespace, `k${i}`))?.value).toEqual({ label });
+    // Every other hostile label is a candidate for this query; exactly one
+    // document may come back, and it must be this one.
+    const items = await store.search(namespace, { limit: 100 });
+    expect(items.map((item) => item.value)).toEqual([{ label }]);
+    expect(items[0].namespace).toEqual(namespace);
+  }
+
+  // "*" is a label, not a wildcard.
+  expect(await store.search(["hostile", "*"], { limit: 100 })).toHaveLength(1);
+});
+
+it("treats the empty key as a key, not as a missing one", async () => {
+  await store.put(["emptykey", "scope"], "", { which: "empty" });
+  await store.put(["emptykey", "other"], "", { which: "other" });
+
+  expect((await store.get(["emptykey", "scope"], ""))?.value).toEqual({
+    which: "empty",
+  });
+  expect((await store.get(["emptykey", "other"], ""))?.value).toEqual({
+    which: "other",
+  });
+  expect(await store.get(["emptykey", "absent"], "")).toBeNull();
+});
+
+it("verifies every page when candidates outnumber one page", async () => {
+  // Same two labels in both orders: the narrowed query is an unordered AND,
+  // so all 300 match it and only verification separates them. 150 exceeds a
+  // single page, so this also exercises resuming across page boundaries.
+  const plain = new RedisStore(container.client);
+  for (let i = 0; i < 150; i++) {
+    await plain.put(["big", "ns"], `mine${i}`, { i });
+    await plain.put(["ns", "big"], `theirs${i}`, { i });
+  }
+  await vi.waitFor(
+    async () => {
+      const info = await container.client.sendCommand(["FT.INFO", "store"]);
+      expect(
+        Array.isArray(info) && Number(info[info.indexOf("indexing") + 1])
+      ).toBe(0);
+    },
+    { timeout: 30000 }
+  );
+
+  const items = await plain.search(["big", "ns"], { limit: 500 });
+  expect(items).toHaveLength(150);
+  expect(items.every((item) => item.key.startsWith("mine"))).toBe(true);
+
+  // And the page boundary itself: reading in slices must not drop or repeat.
+  const keys = new Set<string>();
+  for (let offset = 0; offset < 150; offset += 40)
+    for (const item of await plain.search(["big", "ns"], { offset, limit: 40 }))
+      keys.add(item.key);
+  expect(keys.size).toBe(150);
+});

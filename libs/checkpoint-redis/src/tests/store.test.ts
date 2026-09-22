@@ -85,12 +85,34 @@ describe("namespace boundaries", () => {
 });
 
 describe("RedisStore namespace isolation", () => {
-  it("sanitizes caller-controlled namespace queries", async () => {
+  it.each([
+    [["tenant", "a) | @prefix:(victim"], "@prefix:(tenant)"],
+    // A backslash escapes its neighbour, so RediSearch indexes "a\b" as the
+    // single token "ab". Guessing at "a" and "b" would name tokens that do
+    // not exist while matching a different namespace that has them.
+    [["tenant", "a\\b"], "@prefix:(tenant)"],
+    [["tenant", "a-b"], "@prefix:(tenant)"],
+    [["tenant", "a b"], "@prefix:(tenant)"],
+    // Clean labels are named whole; nothing is taken apart.
+    [["tenant", "acme_1"], "@prefix:(tenant acme_1)"],
+    [["tenant", "café"], "@prefix:(tenant café)"],
+    // Nothing nameable at all still has to be a legal query.
+    [["a-b", "c d"], "*"],
+  ])("narrows %s to %s", async (namespace, query) => {
     const client = createStubClient();
-    await new RedisStore(client).search(["tenant", "a) | @prefix:(victim"]);
-    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
-      "@prefix:(tenant a prefix victim)"
-    );
+    await new RedisStore(client).search(namespace);
+    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(query);
+  });
+
+  it("never lets a label reach the query grammar", async () => {
+    const client = createStubClient();
+    for (const label of ["a) | @prefix:(x", "*", "{a}", 'a"b', "a|b", "~a"]) {
+      vi.mocked(client.ft.search).mockClear();
+      await new RedisStore(client).search(["tenant", label]);
+      expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
+        "@prefix:(tenant)"
+      );
+    }
   });
 
   it("returns no result for a namespace that aliases another namespace", async () => {
