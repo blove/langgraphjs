@@ -482,3 +482,18 @@ it("derives terms only for characters RediSearch actually splits on", async () =
     }
   }
 });
+
+it("does not scan the store when a real term simply matched nothing", async () => {
+  // The narrowed query names a term the index has never seen, so it matches
+  // nothing -- but it was a real query, not one stopwords emptied out, and
+  // the engine says so. Widening here would scan every document to confirm
+  // an answer already known.
+  const searches = vi.spyOn(container.client.ft, "search");
+  const items = await store.search(["tenant", "zzznosuchlabel"], { limit: 10 });
+  const queries = searches.mock.calls.map(([, query]) => String(query));
+  searches.mockRestore();
+
+  expect(items).toEqual([]);
+  expect(queries).toContain("@prefix:(tenant zzznosuchlabel)");
+  expect(queries).not.toContain("*");
+});

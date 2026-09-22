@@ -556,11 +556,40 @@ export class RedisStore {
     const first = await run(narrowed);
     // Keeping nothing is not the same as matching nothing: a query that
     // matched documents named every label the caller's own documents carry,
-    // so "none of them were yours" is the final answer. Only a query that
-    // matched nothing at all is worth asking again without the narrowing.
+    // so "none of them were yours" is the final answer.
     if (first.kept.length > 0 || first.matched > 0 || narrowed === widened)
       return first.kept;
+    // It matched nothing, which is only ambiguous if the query itself had
+    // nothing left to match with. Asking costs one cheap round trip; being
+    // wrong costs a scan of the whole store.
+    if (!(await this.matchesNothingByConstruction(narrowed))) return first.kept;
     return (await run(widened)).kept;
+  }
+
+  /**
+   * Whether RediSearch reduced `query` to nothing before running it, so that
+   * its empty result says nothing about what the store holds.
+   *
+   * Every term a label yields may be a stopword -- `["a", "is"]` is two of
+   * them -- leaving a query that cannot match however many documents are
+   * there. The engine reports its own parse, which beats keeping a copy of
+   * the list: `STOPWORDS` is per-index, and `FT.INFO` omits the field
+   * entirely for an index that never customised it.
+   *
+   * Anything unreadable counts as degenerate, which only costs the wider
+   * query that would otherwise have run unconditionally.
+   */
+  private async matchesNothingByConstruction(query: string): Promise<boolean> {
+    try {
+      const plan = await (this.client as RedisClientConnection).sendCommand([
+        "FT.EXPLAIN",
+        "store",
+        query,
+      ]);
+      return String(plan).trim() === "<empty>";
+    } catch {
+      return true;
+    }
   }
 
   private async findDocument(
