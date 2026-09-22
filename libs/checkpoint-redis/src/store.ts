@@ -477,51 +477,82 @@ export class RedisStore {
   }
 
   /**
-   * The document at exactly `prefix`/`key`, ignoring near matches.
+   * Up to `wanted` results `keep` accepts, from the documents `narrowed`
+   * matches, paging until there are enough or Redis is exhausted.
    *
-   * The indexed query only narrows, so a page can be entirely near misses and
-   * the document being sought can sit on any later page. Taking the first hit
-   * instead is what let a read -- and a `put` choosing what to replace --
-   * reach another namespace.
+   * If nothing survives, the search runs again as `widened`. A narrowed
+   * query that finds nothing cannot be told apart from an empty namespace:
+   * a term read off a label may never have been indexed under that spelling,
+   * because a backslash joins the runs around it and an index defines its
+   * own stopwords. Widening costs a scan only over a result already empty,
+   * and it is what keeps the narrowing from having to be right.
    */
-  private async findDocument(
-    prefix: string,
-    key: string
-  ): Promise<{ id: string; value: StoreDocument } | undefined> {
-    const scan = async (query: string) => {
+  private async collectCandidates<T>(
+    narrowed: string,
+    widened: string,
+    wanted: number,
+    searchOptions: Record<string, unknown>,
+    keep: (value: StoreDocument, id: string) => Promise<T | undefined>
+  ): Promise<T[]> {
+    const run = async (query: string) => {
+      const kept: T[] = [];
       for (let from = 0; ; from += CANDIDATE_PAGE_SIZE) {
         const results = await this.client.ft.search("store", query, {
+          ...searchOptions,
           LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
         });
         for (const doc of results.documents) {
-          const value = doc.value as unknown as StoreDocument;
-          if (value.prefix === prefix && value.key === key)
-            return { id: doc.id, value };
+          const value = await keep(
+            doc.value as unknown as StoreDocument,
+            doc.id
+          );
+          if (value !== undefined) kept.push(value);
+          if (kept.length >= wanted) return kept;
         }
         if (
           results.documents.length === 0 ||
           from + results.documents.length >= results.total
         )
-          return undefined;
+          return kept;
       }
     };
 
+    const kept = await run(narrowed);
+    if (kept.length > 0 || narrowed === widened) return kept;
+    return run(widened);
+  }
+
+  /**
+   * The document at exactly `prefix`/`key`, ignoring near matches.
+   *
+   * The indexed query only narrows, so a page can be entirely near misses
+   * and the document being sought can sit on any later page. Taking the
+   * first hit instead is what let a read -- and a `put` choosing what to
+   * replace -- reach another namespace.
+   */
+  private async findDocument(
+    prefix: string,
+    key: string
+  ): Promise<{ id: string; value: StoreDocument } | undefined> {
     const candidates = this.namespaceTerms(prefix);
     // The empty string is a usable key, but `@key:{}` is not a legal TAG
     // filter, so there the candidate query has to carry the lookup alone.
     const keyFilter =
       key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
-    const hit = await scan(
-      keyFilter === undefined ? candidates : `(${candidates}) (${keyFilter})`
-    );
-    if (hit !== undefined || candidates === "*") return hit;
+    const withKey = (candidateQuery: string) =>
+      keyFilter === undefined
+        ? candidateQuery
+        : `(${candidateQuery}) (${keyFilter})`;
 
-    // Finding nothing does not prove nothing is there. A term read off a
-    // label may never have been indexed under that spelling -- a backslash
-    // joins the runs around it, and an index defines its own stopwords --
-    // and those two cases are indistinguishable from an absent document.
-    // Ask again without the narrowing rather than believe it.
-    return scan(keyFilter ?? "*");
+    const [found] = await this.collectCandidates(
+      withKey(candidates),
+      keyFilter ?? "*",
+      1,
+      {},
+      async (value, id) =>
+        value.prefix === prefix && value.key === key ? { id, value } : undefined
+    );
+    return found;
   }
 
   async get(
@@ -805,69 +836,33 @@ export class RedisStore {
       }
     }
 
-    // Regular search without vectors
+    // Regular search without vectors. Confirming the namespace has to happen
+    // before the page is cut, or a foreign namespace consumes a slot the
+    // caller never sees refilled.
     const queryStr = this.namespaceTerms(prefix);
-
-    // Confirming the namespace has to happen before the page is cut, or a
-    // foreign namespace consumes a slot the caller never sees refilled.
-    const wanted = offset + limit;
     try {
-      const collect = async (query: string) => {
-        const items: SearchItem[] = [];
-        for (let from = 0; ; from += CANDIDATE_PAGE_SIZE) {
-          const results = await this.client.ft.search("store", query, {
-            LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
-            SORTBY: { BY: "created_at", DIRECTION: "DESC" },
-          });
-
-          for (const doc of results.documents) {
-            const jsonDoc = doc.value as unknown as StoreDocument;
-            if (!isWithinNamespace(jsonDoc.prefix, prefix)) {
-              continue;
-            }
-
-            // Apply advanced filter
-            if (options?.filter) {
-              if (
-                !FilterBuilder.matchesFilter(
-                  jsonDoc.value || {},
-                  options.filter
-                )
-              ) {
-                continue;
-              }
-            }
-
-            // Refresh TTL if requested
-            if (options?.refreshTTL) {
-              await this.refreshItemTTL(doc.id);
-            }
-
-            items.push({
-              value: jsonDoc.value,
-              key: jsonDoc.key,
-              namespace: jsonDoc.prefix.split("."),
-              created_at: new Date(jsonDoc.created_at / 1000000),
-              updated_at: new Date(jsonDoc.updated_at / 1000000),
-            });
-          }
-
+      const items = await this.collectCandidates(
+        queryStr,
+        "*",
+        offset + limit,
+        { SORTBY: { BY: "created_at", DIRECTION: "DESC" } },
+        async (jsonDoc, id) => {
+          if (!isWithinNamespace(jsonDoc.prefix, prefix)) return undefined;
           if (
-            items.length >= wanted ||
-            results.documents.length === 0 ||
-            from + results.documents.length >= results.total
-          ) {
-            break;
-          }
+            options?.filter &&
+            !FilterBuilder.matchesFilter(jsonDoc.value || {}, options.filter)
+          )
+            return undefined;
+          if (options?.refreshTTL) await this.refreshItemTTL(id);
+          return {
+            value: jsonDoc.value,
+            key: jsonDoc.key,
+            namespace: jsonDoc.prefix.split("."),
+            created_at: new Date(jsonDoc.created_at / 1000000),
+            updated_at: new Date(jsonDoc.updated_at / 1000000),
+          };
         }
-        return items;
-      };
-
-      let items = await collect(queryStr);
-      // As in `findDocument`: an empty result can mean an empty namespace or
-      // a term that was never indexed under the spelling we derived. Widen
-      // rather than believe it -- the scan only runs over what was empty.
-      if (items.length === 0 && queryStr !== "*") items = await collect("*");
+      );
       return items.slice(offset, offset + limit);
     } catch (error: any) {
       if (error.message?.includes("no such index")) {
