@@ -485,16 +485,20 @@ export class RedisStore {
   }
 
   /**
-   * Page through the documents `narrowed` selects, keeping the ones `keep`
+   * Page through the documents `narrowed` selects, keeping the ones `accept`
    * accepts until `wanted` of them are found.
    *
    * `accept` only answers whether a document is one the caller asked for;
-   * what to do with it is the caller's business, after this returns. Finding
-   * nothing is not proof that nothing is there: every term a label yields may
-   * be a RediSearch stopword, leaving a query that matches nothing at all, so
-   * a query that matched nothing is retried once against `widened`. A miss is
-   * always total rather than partial -- a nested namespace yields every term
-   * its parent does -- so a query that matched anything needs no retry.
+   * what to do with it is the caller's business, after this returns.
+   *
+   * Finding nothing is not proof that nothing is there: every label may be a
+   * RediSearch stopword, leaving a query that matches nothing at all, so a
+   * query that matched nothing is retried once against `widened`. A query
+   * that matched *something* is not retried, and that shortcut is only sound
+   * because `namespaceTerms` names whole labels and never fragments: every
+   * document at or below the requested namespace carries each named label as
+   * a token, so the query cannot match some of them and miss the rest. Guess
+   * at a fragment and it can -- see that method for the case that proved it.
    */
   private async collectCandidates(
     narrowed: string,
@@ -527,10 +531,10 @@ export class RedisStore {
     };
 
     const first = await run(narrowed);
-    // Keeping nothing is not the same as matching nothing. A narrowing that
-    // matched documents cannot have skipped others, so "none of them were
-    // yours" is the final answer. Only a query that matched nothing at all
-    // is ambiguous enough to be worth asking again without it.
+    // Keeping nothing is not the same as matching nothing: a query that
+    // matched documents named every label the caller's own documents carry,
+    // so "none of them were yours" is the final answer. Only a query that
+    // matched nothing at all is worth asking again without the narrowing.
     if (first.kept.length > 0 || first.matched > 0 || narrowed === widened)
       return first.kept;
     return (await run(widened)).kept;
@@ -867,36 +871,21 @@ export class RedisStore {
         const prefix = (doc.value as unknown as StoreDocument).prefix;
         const parts = prefix.split(".");
 
-        // Apply prefix filter if specified
-        if (options?.prefix) {
-          // Check if this namespace starts with the specified prefix
-          if (parts.length < options.prefix.length) continue;
-
-          let matches = true;
-          for (let i = 0; i < options.prefix.length; i++) {
-            if (parts[i] !== options.prefix[i]) {
-              matches = false;
-              break;
-            }
-          }
-          if (!matches) continue;
-        }
-
-        // Apply suffix filter if specified
-        if (options?.suffix) {
-          // Check if this namespace ends with the specified suffix
-          if (parts.length < options.suffix.length) continue;
-
-          let matches = true;
-          const startIdx = parts.length - options.suffix.length;
-          for (let i = 0; i < options.suffix.length; i++) {
-            if (parts[startIdx + i] !== options.suffix[i]) {
-              matches = false;
-              break;
-            }
-          }
-          if (!matches) continue;
-        }
+        // The same segment rule the reads use, so there is one definition of
+        // what "inside this namespace" means rather than two to keep in step.
+        if (
+          options?.prefix &&
+          !isWithinNamespace(prefix, options.prefix.join("."))
+        )
+          continue;
+        if (
+          options?.suffix &&
+          !isWithinNamespace(
+            parts.slice().reverse().join("."),
+            options.suffix.slice().reverse().join(".")
+          )
+        )
+          continue;
 
         // Apply max depth
         if (options?.maxDepth) {

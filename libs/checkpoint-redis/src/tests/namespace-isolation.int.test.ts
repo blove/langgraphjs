@@ -301,3 +301,115 @@ it("verifies every page when candidates outnumber one page", async () => {
       keys.add(item.key);
   expect(keys.size).toBe(150);
 });
+
+it("matches listNamespaces prefix and suffix at segment boundaries", async () => {
+  const plain = new RedisStore(container.client);
+  for (const ns of [
+    ["lsn", "a"],
+    ["lsn", "a", "leaf"],
+    ["lsn", "ab"],
+    ["lsn", "a", "bleaf"],
+    ["other", "lsn", "a"],
+  ])
+    await plain.put(ns, "k", {});
+
+  const listed = async (o: Parameters<typeof plain.listNamespaces>[0]) =>
+    (await plain.listNamespaces({ ...o, limit: 100 }))
+      .map((n) => n.join("."))
+      .filter((n) => n.startsWith("lsn") || n.includes(".lsn."))
+      .sort();
+
+  // "lsn.ab" shares a string prefix with "lsn.a" but not a segment one.
+  expect(await listed({ prefix: ["lsn", "a"] })).toEqual([
+    "lsn.a",
+    "lsn.a.bleaf",
+    "lsn.a.leaf",
+  ]);
+  // "bleaf" ends with "leaf" as a string, never as a segment.
+  expect(await listed({ suffix: ["leaf"] })).toEqual(["lsn.a.leaf"]);
+  expect(await listed({ suffix: ["a", "leaf"] })).toEqual(["lsn.a.leaf"]);
+  expect(await listed({ suffix: ["lsn", "a"] })).toEqual([
+    "lsn.a",
+    "other.lsn.a",
+  ]);
+});
+
+it("agrees with a plain string comparison on random hostile namespaces", async () => {
+  // Hand-picked edge cases only cover what was thought of. This generates
+  // namespaces from a pool built to break the tokenizer, then checks every
+  // read against the definition of containment rather than against a fixture.
+  //
+  // It does not reach the widening retry: every namespace here is scoped
+  // under "fz" so the generated set is a closed world to compare against,
+  // and that label alone keeps the narrowed query matching something. The
+  // all-stopword case that needs widening has its own test above.
+  // mulberry32: a linear congruential generator's low bits cycle far too
+  // fast for `% n`, which collapsed an earlier draft to 33 distinct
+  // namespaces out of 400 draws.
+  let seed = 0x5eed;
+  const rnd = (n: number) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n) | 0;
+  };
+  const pool = [
+    ..."abzAZ09_",
+    "a",
+    "is",
+    "the",
+    " ",
+    "\t",
+    "\\",
+    "|",
+    "{",
+    "}",
+    "(",
+    ")",
+    '"',
+    "'",
+    "*",
+    "~",
+    "-",
+    ":",
+    "\n",
+    "é",
+    "日",
+    "@",
+    "%",
+    "$",
+  ];
+  const label = () =>
+    Array.from({ length: 1 + rnd(4) }, () => pool[rnd(pool.length)]).join("");
+
+  const fuzz = new RedisStore(container.client);
+  const made = new Set<string>();
+  const namespaces: string[][] = [];
+  for (let i = 0; i < 400; i++) {
+    const ns = ["fz", ...Array.from({ length: 1 + rnd(2) }, label)];
+    // `put` rejects a label containing "." or one that is empty, and the
+    // flattened prefix must stay unique for the comparison to be meaningful.
+    if (ns.some((l) => l.includes(".") || l === "")) continue;
+    const flat = ns.join(".");
+    if (made.has(flat)) continue;
+    made.add(flat);
+    namespaces.push(ns);
+    await fuzz.put(ns, "k", { flat });
+  }
+  expect(namespaces.length).toBeGreaterThan(80);
+
+  for (const ns of namespaces) {
+    const flat = ns.join(".");
+    // The definition, written out: equal, or nested one segment deeper.
+    const expected = namespaces
+      .map((n) => n.join("."))
+      .filter((n) => n === flat || n.startsWith(`${flat}.`))
+      .sort();
+
+    expect((await fuzz.get(ns, "k"))?.value).toEqual({ flat });
+    const got = (await fuzz.search(ns, { limit: 200 }))
+      .map((item) => item.namespace.join("."))
+      .sort();
+    expect(got, `search(${JSON.stringify(ns)})`).toEqual(expected);
+  }
+});
