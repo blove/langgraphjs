@@ -339,7 +339,17 @@ const SCHEMAS = [
   },
 ];
 
+/**
+ * Documents read per page while looking for ones in the caller's namespace.
+ *
+ * The page doubles up to `CANDIDATE_PAGE_MAX`, so a namespace the query
+ * narrows well is answered in one small round trip, while one it narrows
+ * poorly costs a trip per `CANDIDATE_PAGE_MAX` documents rather than per
+ * hundred. Reading 100k candidates takes ~100 trips instead of ~1000.
+ */
 const CANDIDATE_PAGE_SIZE = 100;
+const CANDIDATE_PAGE_MAX = 1000;
+
 const KNN_RETRY_LIMIT = 1000;
 
 /**
@@ -487,27 +497,35 @@ export class RedisStore {
   ): Promise<T[]> {
     const run = async (query: string) => {
       const kept: T[] = [];
-      for (let from = 0; ; from += CANDIDATE_PAGE_SIZE) {
+      let from = 0;
+      let size = CANDIDATE_PAGE_SIZE;
+      let matched = 0;
+      for (;;) {
         const results = await this.client.ft.search("store", query, {
           ...searchOptions,
-          LIMIT: { from, size: CANDIDATE_PAGE_SIZE },
+          LIMIT: { from, size },
         });
+        matched = results.total;
         for (const doc of results.documents) {
           const value = keep(doc.value as unknown as StoreDocument, doc.id);
           if (value !== undefined) kept.push(value);
-          if (kept.length >= wanted) return kept;
+          if (kept.length >= wanted) return { kept, matched };
         }
-        if (
-          results.documents.length === 0 ||
-          from + results.documents.length >= results.total
-        )
-          return kept;
+        from += results.documents.length;
+        if (results.documents.length === 0 || from >= results.total)
+          return { kept, matched };
+        size = Math.min(size * 2, CANDIDATE_PAGE_MAX);
       }
     };
 
-    const kept = await run(narrowed);
-    if (kept.length > 0 || narrowed === widened) return kept;
-    return run(widened);
+    const first = await run(narrowed);
+    // Keeping nothing is not the same as matching nothing. A narrowing that
+    // matched documents cannot have skipped others, so "none of them were
+    // yours" is the final answer. Only a query that matched nothing at all
+    // is ambiguous enough to be worth asking again without it.
+    if (first.kept.length > 0 || first.matched > 0 || narrowed === widened)
+      return first.kept;
+    return (await run(widened)).kept;
   }
 
   private async findDocument(
@@ -819,9 +837,12 @@ export class RedisStore {
         },
         { SORTBY: { BY: "created_at", DIRECTION: "DESC" } }
       );
+      // Only the page the caller receives; documents skipped by `offset` were
+      // never read by anyone and must not have their expiry extended.
+      const page = found.slice(offset, offset + limit);
       if (options?.refreshTTL)
-        for (const { id } of found) await this.refreshItemTTL(id);
-      return found.slice(offset, offset + limit).map(({ item }) => item);
+        for (const { id } of page) await this.refreshItemTTL(id);
+      return page.map(({ item }) => item);
     } catch (error) {
       if (errorIncludes(error, "no such index")) {
         return [];

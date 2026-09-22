@@ -70,9 +70,51 @@ describe("RedisStore namespace isolation", () => {
       .mockResolvedValueOnce({ total: 150, documents: [doc("tenant.a", "k")] });
     const item = await new RedisStore(client).get(["tenant", "a"], "k");
     expect(item?.namespace).toEqual(["tenant", "a"]);
+    // Resume from what was actually read, not from what was asked for, and
+    // widen the page so a poorly narrowed namespace costs log-many trips.
     expect(vi.mocked(client.ft.search).mock.calls[1][2]).toMatchObject({
-      LIMIT: { from: 100, size: 100 },
+      LIMIT: { from: 1, size: 200 },
     });
+  });
+
+  it("does not widen when the narrowing matched but nothing was ours", async () => {
+    // A narrowing that matched documents cannot have skipped others, so an
+    // empty namespace is answered without a second pass over the store.
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockResolvedValue({
+      total: 2,
+      documents: [doc("other.ns", "a"), doc("other.ns", "b")],
+    });
+    expect(await new RedisStore(client).search(["tenant", "missing"])).toEqual(
+      []
+    );
+    expect(client.ft.search).toHaveBeenCalledTimes(1);
+  });
+
+  it("grows the page rather than reading a large store 100 at a time", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockImplementation((async (
+      _index: string,
+      _query: string,
+      options: any
+    ) => {
+      const from = options?.LIMIT?.from ?? 0;
+      const size = options?.LIMIT?.size ?? 10;
+      const total = 100_000;
+      return {
+        total,
+        documents: Array.from(
+          { length: Math.max(0, Math.min(size, total - from)) },
+          (_, i) => doc("other.ns", `k${from + i}`)
+        ),
+      };
+    }) as any);
+    expect(await new RedisStore(client).search(["tenant", "missing"])).toEqual(
+      []
+    );
+    expect(
+      vi.mocked(client.ft.search).mock.calls.length
+    ).toBeLessThanOrEqual(110);
   });
 
   it("widens an empty token query without trusting the wider results", async () => {
@@ -86,6 +128,35 @@ describe("RedisStore namespace isolation", () => {
     const items = await new RedisStore(client).search(["tenant", "a"]);
     expect(items.map((item) => item.namespace)).toEqual([["tenant", "a"]]);
     expect(vi.mocked(client.ft.search).mock.calls[1][1]).toBe("*");
+  });
+
+  it("refreshes the TTL of the page it returns, not of the offset", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockResolvedValue({
+      total: 110,
+      documents: Array.from({ length: 110 }, (_, i) =>
+        doc("tenant.a", `k${i}`)
+      ),
+    });
+    const expire = vi.spyOn(client, "expire").mockResolvedValue(true as any);
+    vi.spyOn(client.json, "get").mockResolvedValue({ ttl: 60 } as any);
+    const store = new RedisStore(client, {
+      ttl: { defaultTTL: 60, refreshOnRead: true },
+    });
+    const items = await store.search(["tenant", "a"], {
+      offset: 100,
+      limit: 10,
+      refreshTTL: true,
+    });
+    expect(items).toHaveLength(10);
+    // Exactly the 10 returned, not the 110 that had to be read to reach
+    // them. (Each refresh expires the item key and its vector key.)
+    const refreshed = expire.mock.calls
+      .map(([id]) => String(id))
+      .filter((id) => id.startsWith("store:"));
+    expect([...new Set(refreshed)]).toEqual(
+      Array.from({ length: 10 }, (_, i) => `store:tenant.a:k${100 + i}`)
+    );
   });
 
   it("propagates unexpected lookup failures", async () => {
