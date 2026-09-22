@@ -313,6 +313,7 @@ export interface StoreConfig {
 const REDIS_KEY_SEPARATOR = ":";
 const STORE_PREFIX = "store";
 const STORE_VECTOR_PREFIX = "store_vectors";
+const EXACT_NAMESPACE_FIELD = "prefix_exact";
 
 const SCHEMAS = [
   {
@@ -369,6 +370,7 @@ export class RedisStore {
   private readonly indexConfig?: IndexConfig;
   private readonly ttlConfig?: TTLConfig;
   private readonly embeddings?: any;
+  private exactNamespaceAvailable = false;
 
   constructor(client: RedisConnection, config?: StoreConfig) {
     this.client = client;
@@ -457,6 +459,33 @@ export class RedisStore {
         }
       }
     }
+
+    for (const index of this.indexConfig
+      ? [SCHEMAS[0].index, SCHEMAS[1].index]
+      : [SCHEMAS[0].index]) {
+      try {
+        await this.client.ft.alter(index, {
+          "$.prefix": {
+            type: "TAG",
+            AS: EXACT_NAMESPACE_FIELD,
+            CASESENSITIVE: true,
+          },
+        } as any);
+      } catch {
+        // The field already exists or this Redis user cannot alter the index.
+      }
+    }
+
+    try {
+      await this.client.ft.search(
+        SCHEMAS[0].index,
+        `@${EXACT_NAMESPACE_FIELD}:{probe}`,
+        { LIMIT: { from: 0, size: 0 } }
+      );
+      this.exactNamespaceAvailable = true;
+    } catch {
+      this.exactNamespaceAvailable = false;
+    }
   }
 
   /**
@@ -534,11 +563,11 @@ export class RedisStore {
     prefix: string,
     key: string
   ): Promise<{ id: string; value: StoreDocument } | undefined> {
-    const candidates = this.namespaceTerms(prefix);
-    // The empty string is a usable key, but `@key:{}` is not a legal TAG
-    // filter, so there the candidate query has to carry the lookup alone.
     const keyFilter =
       key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
+    const candidates = this.exactNamespaceAvailable
+      ? `@${EXACT_NAMESPACE_FIELD}:{${this.escapeTagValue(prefix)}}`
+      : this.namespaceTerms(prefix);
     const withKey = (candidateQuery: string) =>
       keyFilter === undefined
         ? candidateQuery
@@ -546,7 +575,7 @@ export class RedisStore {
 
     const [found] = await this.collectCandidates(
       withKey(candidates),
-      keyFilter ?? "*",
+      this.exactNamespaceAvailable ? withKey(candidates) : (keyFilter ?? "*"),
       1,
       {},
       async (value, id) =>
@@ -733,8 +762,6 @@ export class RedisStore {
     if (options?.query && this.indexConfig && this.embeddings) {
       const [embedding] = await this.embeddings.embedDocuments([options.query]);
 
-      // Build KNN query
-      // For prefix search, use wildcard since we want to match any document starting with this prefix
       const queryStr = this.namespaceTerms(prefix);
       const vectorBytes = Buffer.from(new Float32Array(embedding).buffer);
       // KNN returns only the `k` nearest, and rejecting a foreign namespace
@@ -818,13 +845,10 @@ export class RedisStore {
           queryStr,
           Math.max(wanted, CANDIDATE_PAGE_SIZE)
         );
-        // Too few of the nearest belonged to the caller: look further out.
         if (items.length < wanted) {
           items = await collect(queryStr, KNN_RETRY_LIMIT);
         }
-        // Still nothing, which may mean the narrowing missed rather than the
-        // namespace being empty. Drop it and look once more.
-        if (items.length === 0 && queryStr !== "*") {
+        if (items.length < wanted && queryStr !== "*") {
           items = await collect("*", KNN_RETRY_LIMIT);
         }
         return items.slice(offset, offset + limit);
