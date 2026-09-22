@@ -146,3 +146,71 @@ describe("namespace isolation", () => {
     ]);
   });
 });
+
+describe("candidate collection", () => {
+  // One helper backs both the point lookup and the non-vector search, so
+  // these pin its contract rather than either caller's.
+
+  it("stops at the first page once the caller's page is filled", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockResolvedValue({
+      total: 500,
+      documents: Array.from({ length: 100 }, (_, i) =>
+        doc("tenant.a", `k${i}`)
+      ),
+    });
+    const items = await new RedisStore(client).search(["tenant", "a"], {
+      limit: 3,
+    });
+    expect(items).toHaveLength(3);
+    expect(client.ft.search).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not widen when the narrowed query already answered", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.search).mockResolvedValue({
+      total: 1,
+      documents: [doc("tenant.a", "k")],
+    });
+    await new RedisStore(client).get(["tenant", "a"], "k");
+    expect(client.ft.search).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again without the narrowing when a lookup finds nothing", async () => {
+    // A term derived from a label may never have been indexed under that
+    // spelling, which is indistinguishable from the document being absent.
+    const client = createStubClient();
+    vi.mocked(client.ft.search)
+      .mockResolvedValueOnce({ total: 0, documents: [] })
+      .mockResolvedValueOnce({ total: 1, documents: [doc("tenant.a", "k")] });
+    const item = await new RedisStore(client).get(["tenant", "a"], "k");
+    expect(item?.namespace).toEqual(["tenant", "a"]);
+    expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
+      "(@prefix:(tenant a)) (@key:{k})"
+    );
+    expect(vi.mocked(client.ft.search).mock.calls[1][1]).toBe("@key:{k}");
+  });
+
+  it("asks again without the narrowing when a search finds nothing", async () => {
+    const client = createStubClient();
+    vi.mocked(client.ft.search)
+      .mockResolvedValueOnce({ total: 0, documents: [] })
+      .mockResolvedValueOnce({ total: 1, documents: [doc("tenant.a", "k")] });
+    const items = await new RedisStore(client).search(["tenant", "a"]);
+    expect(items.map((item) => item.key)).toEqual(["k"]);
+    expect(vi.mocked(client.ft.search).mock.calls[1][1]).toBe("*");
+  });
+
+  it("widening still confirms the namespace", async () => {
+    // Dropping the narrowing must not drop the check it exists alongside.
+    const client = createStubClient();
+    vi.mocked(client.ft.search)
+      .mockResolvedValueOnce({ total: 0, documents: [] })
+      .mockResolvedValueOnce({
+        total: 2,
+        documents: [doc("other.ns", "k"), doc("tenant.a", "k")],
+      });
+    const items = await new RedisStore(client).search(["tenant", "a"]);
+    expect(items.map((item) => item.namespace.join("."))).toEqual(["tenant.a"]);
+  });
+});
