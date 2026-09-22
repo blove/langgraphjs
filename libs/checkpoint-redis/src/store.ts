@@ -350,6 +350,20 @@ const SCHEMAS = [
 const CANDIDATE_PAGE_MAX = 1000;
 
 /**
+ * Characters RediSearch keeps inside a token: it splits on punctuation and
+ * whitespace, and keeps letters, digits, `_` and everything non-ASCII.
+ */
+const NOT_INSIDE_A_TOKEN = /[^0-9A-Za-z_\u0080-\uffff]+/;
+
+/**
+ * Characters that neither stay inside a token nor split one, so what the
+ * index stored for a label containing them cannot be derived: a backslash
+ * escapes its neighbour, and the other control characters are swallowed.
+ * Tab is not among them -- it splits, like the other whitespace.
+ */
+const UNMODELED_IN_LABEL = /[\u0000-\u0008\u000a-\u001f\\\u007f]/;
+
+/**
  * Whether `found` names the requested namespace or one nested inside it.
  *
  * Every isolation guarantee in this package reduces to this predicate: the
@@ -466,21 +480,30 @@ export class RedisStore {
   /**
    * A query that matches at least every document in `prefix` and below.
    *
-   * Only a whole label made of characters RediSearch keeps inside a token
-   * can be named. Anything else is skipped rather than taken apart: a
-   * backslash escapes its neighbour, so `a\b` is indexed as the single
-   * token `ab` and a query guessing at `a` and `b` names tokens the index
-   * never stored -- while still matching some *other* namespace that does
-   * have them. Skipping a label only widens the candidate set, which the
-   * namespace check then narrows, so it can cost time but never an answer.
+   * RediSearch splits a stored value on punctuation and whitespace and keeps
+   * everything else inside a token, so the terms a label contributes can be
+   * derived -- except where a character does neither. A backslash escapes
+   * its neighbour (`a\b` is indexed as the single token `ab`) and a newline
+   * is swallowed, so a label carrying one is indexed as something this
+   * cannot predict. Guessing there does not merely fail to match: it names
+   * tokens the index never stored while still matching some *other*
+   * namespace that does have them.
+   *
+   * Such a label is skipped whole. That only widens the candidate set, which
+   * the namespace check then narrows, so it costs time and never an answer.
    *
    * It is also what keeps a caller's label out of the query grammar: a term
-   * that survives this filter cannot contain `(`, `)` or `|`.
+   * that survives this cannot contain `(`, `)` or `|`.
+   *
+   * `namespace-isolation.int.test.ts` pins both halves against a container.
    */
   private namespaceTerms(prefix: string): string {
-    const terms = prefix
-      .split(".")
-      .filter((label) => /^[a-zA-Z0-9_\u0080-\uffff]+$/.test(label));
+    const terms: string[] = [];
+    for (const label of prefix.split(".")) {
+      if (UNMODELED_IN_LABEL.test(label)) continue;
+      for (const term of label.split(NOT_INSIDE_A_TOKEN))
+        if (term !== "") terms.push(term);
+    }
     return terms.length > 0 ? `@prefix:(${terms.join(" ")})` : "*";
   }
 

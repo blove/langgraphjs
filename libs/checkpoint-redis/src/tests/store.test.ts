@@ -86,18 +86,22 @@ describe("namespace boundaries", () => {
 
 describe("RedisStore namespace isolation", () => {
   it.each([
-    [["tenant", "a) | @prefix:(victim"], "@prefix:(tenant)"],
-    // A backslash escapes its neighbour, so RediSearch indexes "a\b" as the
-    // single token "ab". Guessing at "a" and "b" would name tokens that do
-    // not exist while matching a different namespace that has them.
-    [["tenant", "a\\b"], "@prefix:(tenant)"],
-    [["tenant", "a-b"], "@prefix:(tenant)"],
-    [["tenant", "a b"], "@prefix:(tenant)"],
-    // Clean labels are named whole; nothing is taken apart.
+    // A label is taken apart only where RediSearch is known to split, so a
+    // hyphen or a space still narrows -- that is what keeps a search over a
+    // "tenant-<uuid>" namespace from scanning the store.
+    [["tenant", "a-b"], "@prefix:(tenant a b)"],
+    [["tenant", "a b"], "@prefix:(tenant a b)"],
     [["tenant", "acme_1"], "@prefix:(tenant acme_1)"],
-    [["tenant", "café"], "@prefix:(tenant café)"],
+    [["tenant", "caf\u00e9"], "@prefix:(tenant caf\u00e9)"],
+    // Punctuation is query syntax and never survives into a term.
+    [["tenant", "a) | @prefix:(victim"], "@prefix:(tenant a prefix victim)"],
+    // A backslash escapes its neighbour, so RediSearch indexes "a\\b" as the
+    // single token "ab". Neither "a" nor "b" exists to be matched, and both
+    // would match a different namespace, so the label is skipped whole.
+    [["tenant", "a\u005cb"], "@prefix:(tenant)"],
+    [["tenant", "a\u000ab"], "@prefix:(tenant)"],
     // Nothing nameable at all still has to be a legal query.
-    [["a-b", "c d"], "*"],
+    [["a\u005cb", "c\u005cd"], "*"],
   ])("narrows %s to %s", async (namespace, query) => {
     const client = createStubClient();
     await new RedisStore(client).search(namespace);
@@ -105,13 +109,25 @@ describe("RedisStore namespace isolation", () => {
   });
 
   it("never lets a label reach the query grammar", async () => {
-    const client = createStubClient();
-    for (const label of ["a) | @prefix:(x", "*", "{a}", 'a"b', "a|b", "~a"]) {
-      vi.mocked(client.ft.search).mockClear();
+    // The shape is the guarantee, not any one expected string: every term is
+    // drawn from characters that cannot close a clause or start a new one.
+    const SAFE = /^(\*|@prefix:\([0-9A-Za-z_\u0080-\uffff]+( [0-9A-Za-z_\u0080-\uffff]+)*\))$/;
+    for (const label of [
+      "a) | @prefix:(x",
+      "*",
+      "{a}",
+      'a"b',
+      "a|b",
+      "~a",
+      "(((",
+      "a\u005cb",
+      " ",
+      "\u00e9|\u65e5",
+    ]) {
+      const client = createStubClient();
       await new RedisStore(client).search(["tenant", label]);
-      expect(vi.mocked(client.ft.search).mock.calls[0][1]).toBe(
-        "@prefix:(tenant)"
-      );
+      const query = String(vi.mocked(client.ft.search).mock.calls[0][1]);
+      expect(query, `label ${JSON.stringify(label)}`).toMatch(SAFE);
     }
   });
 

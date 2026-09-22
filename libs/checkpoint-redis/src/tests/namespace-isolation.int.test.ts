@@ -413,3 +413,72 @@ it("agrees with a plain string comparison on random hostile namespaces", async (
     expect(got, `search(${JSON.stringify(ns)})`).toEqual(expected);
   }
 });
+
+it("derives terms only for characters RediSearch actually splits on", async () => {
+  // The narrowing assumes it can predict what the index stored for a label.
+  // That assumption is only as good as this classification, so measure it
+  // against the engine rather than trusting a documented list: a character
+  // that neither stays inside a token nor splits one -- a backslash escapes
+  // its neighbour, a newline is swallowed -- would silently break it.
+  const chars: string[] = [];
+  for (let c = 32; c < 127; c += 1) chars.push(String.fromCharCode(c));
+  chars.push("\t", "\n", "\r", "é", "日");
+
+  await container.client.sendCommand([
+    "FT.CREATE",
+    "charprobe",
+    "ON",
+    "JSON",
+    "PREFIX",
+    "1",
+    "cp:",
+    "SCHEMA",
+    "$.s",
+    "AS",
+    "s",
+    "TEXT",
+  ]);
+  const keyOf = new Map<string, string>();
+  for (const [i, ch] of chars.entries()) {
+    const key = `cp:${i}`;
+    keyOf.set(ch, key);
+    await container.client.json.set(key, "$", { s: `zaa${ch}bbz` });
+  }
+  await vi.waitFor(
+    async () => {
+      const info = await container.client.sendCommand([
+        "FT.INFO",
+        "charprobe",
+      ]);
+      expect(
+        Array.isArray(info) && Number(info[info.indexOf("indexing") + 1])
+      ).toBe(0);
+    },
+    { timeout: 30000 }
+  );
+
+  const found = await container.client.ft.search("charprobe", "@s:(zaa bbz)", {
+    LIMIT: { from: 0, size: 300 },
+  });
+  const splits = new Set(found.documents.map((d) => d.id));
+
+  const TERM = /^[0-9A-Za-z_\u0080-\uffff]$/;
+  const UNMODELED = /^[\u0000-\u0008\u000a-\u001f\\\u007f]$/;
+  for (const ch of chars) {
+    const reallySplits = splits.has(keyOf.get(ch)!);
+    const label = JSON.stringify(ch);
+    if (TERM.test(ch)) {
+      // Kept inside a token, so it must not split.
+      expect(reallySplits, `${label} is treated as a term character`).toBe(
+        false
+      );
+    } else if (UNMODELED.test(ch)) {
+      // Skipped precisely because it does not split.
+      expect(reallySplits, `${label} is treated as unmodelable`).toBe(false);
+    } else {
+      // Everything else is relied on to split, which is what makes deriving
+      // terms from a fragment of a label sound.
+      expect(reallySplits, `${label} is relied on to split`).toBe(true);
+    }
+  }
+});
