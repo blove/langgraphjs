@@ -368,15 +368,6 @@ export function isWithinNamespace(found: string, prefix: string): boolean {
   return prefix === "" || found === prefix || found.startsWith(`${prefix}.`);
 }
 
-function errorIncludes(error: unknown, text: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "message" in error &&
-    String(error.message).toLowerCase().includes(text)
-  );
-}
-
 export class RedisStore {
   private readonly client: RedisConnection;
   private readonly indexConfig?: IndexConfig;
@@ -574,8 +565,8 @@ export class RedisStore {
         created_at: new Date(jsonDoc.created_at / 1000000),
         updated_at: new Date(jsonDoc.updated_at / 1000000),
       };
-    } catch (error) {
-      if (errorIncludes(error, "no such index")) {
+    } catch (error: any) {
+      if (error.message?.includes("no such index")) {
         return null;
       }
       throw error;
@@ -616,8 +607,8 @@ export class RedisStore {
           );
         }
       }
-    } catch (error) {
-      if (!errorIncludes(error, "no such index")) throw error;
+    } catch (error: any) {
+      if (!error.message?.includes("no such index")) throw error;
     }
 
     // Handle delete operation
@@ -798,7 +789,7 @@ export class RedisStore {
           score: hit.score,
         }));
       } catch (error: any) {
-        if (errorIncludes(error, "no such index")) {
+        if (error.message?.includes("no such index")) {
           return [];
         }
         throw error;
@@ -833,8 +824,8 @@ export class RedisStore {
         created_at: new Date(value.created_at / 1000000),
         updated_at: new Date(value.updated_at / 1000000),
       }));
-    } catch (error) {
-      if (errorIncludes(error, "no such index")) {
+    } catch (error: any) {
+      if (error.message?.includes("no such index")) {
         return [];
       }
       throw error;
