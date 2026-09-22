@@ -515,7 +515,11 @@ export class RedisStore {
   private namespaceTerms(prefix: string): string {
     const terms: string[] = [];
     for (const label of prefix.split(".")) {
-      if (!termsAreKnowable(label)) continue;
+      // Stop, rather than skip: a backslash escapes whatever follows it,
+      // including the "." that joins this label to the next, so everything
+      // after one is indexed as something this cannot predict. Labels before
+      // it are still safe to name, and naming fewer only widens the search.
+      if (!termsAreKnowable(label)) break;
       // Every character here that is not part of a token is one of the
       // separators above, so cutting on them recovers what the index stored.
       for (const term of label.split(BETWEEN_TOKENS))

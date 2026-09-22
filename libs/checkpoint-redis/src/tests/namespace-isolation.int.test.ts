@@ -486,3 +486,40 @@ it("does not let a listing filter alias a namespace it is not", async () => {
   expect(await listed({ suffix: ["one.alias"] })).toEqual([]);
   expect(await listed({ suffix: ["one"] })).toEqual(["alias.one"]);
 });
+
+it("finds a namespace whose label escapes the separator after it", async () => {
+  // A label that is a lone backslash escapes the "." joining it to the next
+  // label, so "fz.\\.Z" is indexed as the tokens "fz" and ".Z" -- the term
+  // "Z" is never stored. Skipping only that label is not enough: the damage
+  // is to the labels after it, so term derivation has to stop there.
+  const escaping = [
+    ["esc", "BS", "Z"],
+    ["esc", "aBS", "tail"],
+    ["esc", "BS"],
+    ["esc", "keep", "BS", "gone"],
+  ].map((labels) => labels.map((l) => l.replace(/BS/g, "\\")));
+
+  for (const [i, namespace] of escaping.entries())
+    await store.put(namespace, `esc${i}`, { at: i });
+
+  for (const [i, namespace] of escaping.entries()) {
+    expect(
+      (await store.get(namespace, `esc${i}`))?.value,
+      `get ${JSON.stringify(namespace)}`
+    ).toEqual({ at: i });
+    // Descendants count: "esc.\\.Z" really is nested under "esc.\\".
+    const flat = namespace.join(".");
+    const expected = escaping
+      .map((n, at) => ({ flat: n.join("."), at }))
+      .filter((n) => n.flat === flat || n.flat.startsWith(`${flat}.`))
+      .map((n) => ({ at: n.at }));
+    expect(
+      (await store.search(namespace, { limit: 50 })).map((item) => item.value),
+      `search ${JSON.stringify(namespace)}`
+    ).toEqual(expect.arrayContaining(expected));
+    expect(
+      (await store.search(namespace, { limit: 50 })).length,
+      `search ${JSON.stringify(namespace)} returned extras`
+    ).toBe(expected.length);
+  }
+});
