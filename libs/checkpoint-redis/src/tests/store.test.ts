@@ -261,6 +261,22 @@ describe("RedisStore namespace isolation", () => {
     expect(vi.mocked(client.json.get).mock.calls.length).toBe(10);
   });
 
+  it("looks past a neighbour's vectors rather than stopping at a round number", async () => {
+    // A caller's one document can sit behind any number of a neighbour's
+    // nearer ones. A retry that asks for a fixed thousand reports it absent;
+    // the ceiling is whatever the server will serve.
+    const client = vectorClient((i) => (i < 500 ? "other.ns" : "tenant.a"));
+    const items = await new RedisStore(client, VECTOR_CONFIG).search(
+      ["tenant", "a"],
+      { query: "hello", limit: 1 }
+    );
+    const ks = vi
+      .mocked(client.ft.search)
+      .mock.calls.map(([, query]) => Number(/KNN (\d+)/.exec(String(query))?.[1]));
+    expect(items).toHaveLength(1);
+    expect(Math.max(...ks)).toBe(10000);
+  });
+
   it("propagates unexpected failures from reads", async () => {
     const client = createStubClient();
     vi.mocked(client.ft.search).mockRejectedValue(new Error("connection lost"));

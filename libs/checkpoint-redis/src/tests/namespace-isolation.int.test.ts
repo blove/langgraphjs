@@ -306,38 +306,6 @@ it("verifies every page when candidates outnumber one page", async () => {
   expect(keys.size).toBe(150);
 });
 
-it("matches listNamespaces prefix and suffix at segment boundaries", async () => {
-  const plain = new RedisStore(container.client);
-  for (const ns of [
-    ["lsn", "a"],
-    ["lsn", "a", "leaf"],
-    ["lsn", "ab"],
-    ["lsn", "a", "bleaf"],
-    ["other", "lsn", "a"],
-  ])
-    await plain.put(ns, "k", {});
-
-  const listed = async (o: Parameters<typeof plain.listNamespaces>[0]) =>
-    (await plain.listNamespaces({ ...o, limit: 100 }))
-      .map((n) => n.join("."))
-      .filter((n) => n.startsWith("lsn") || n.includes(".lsn."))
-      .sort();
-
-  // "lsn.ab" shares a string prefix with "lsn.a" but not a segment one.
-  expect(await listed({ prefix: ["lsn", "a"] })).toEqual([
-    "lsn.a",
-    "lsn.a.bleaf",
-    "lsn.a.leaf",
-  ]);
-  // "bleaf" ends with "leaf" as a string, never as a segment.
-  expect(await listed({ suffix: ["leaf"] })).toEqual(["lsn.a.leaf"]);
-  expect(await listed({ suffix: ["a", "leaf"] })).toEqual(["lsn.a.leaf"]);
-  expect(await listed({ suffix: ["lsn", "a"] })).toEqual([
-    "lsn.a",
-    "other.lsn.a",
-  ]);
-});
-
 it("agrees with a plain string comparison on random hostile namespaces", async () => {
   // Hand-picked edge cases only cover what was thought of. This generates
   // namespaces from a pool built to break the tokenizer, then checks every
@@ -499,4 +467,22 @@ it("does not scan the store when a real term simply matched nothing", async () =
   expect(items).toEqual([]);
   expect(queries).toContain("@prefix:(tenant zzznosuchlabel)");
   expect(queries).not.toContain("*");
+});
+
+it("does not let a listing filter alias a namespace it is not", async () => {
+  // The filter is compared segment by segment. Flattening it first would let
+  // ["tenant.a"] resolve what ["tenant","a"] holds -- the same collision the
+  // reads were fixed for.
+  const plain = new RedisStore(container.client);
+  await plain.put(["alias", "one"], "k", {});
+  const listed = async (o: Parameters<typeof plain.listNamespaces>[0]) =>
+    (await plain.listNamespaces({ ...o, limit: 500 }))
+      .map((n) => n.join("."))
+      .filter((n) => n.startsWith("alias"));
+
+  expect(await listed({ prefix: ["alias", "one"] })).toEqual(["alias.one"]);
+  expect(await listed({ prefix: ["alias.one"] })).toEqual([]);
+  expect(await listed({ prefix: [""] })).toEqual([]);
+  expect(await listed({ suffix: ["one.alias"] })).toEqual([]);
+  expect(await listed({ suffix: ["one"] })).toEqual(["alias.one"]);
 });

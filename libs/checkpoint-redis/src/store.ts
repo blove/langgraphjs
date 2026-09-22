@@ -350,6 +350,14 @@ const SCHEMAS = [
 const CANDIDATE_PAGE_MAX = 1000;
 
 /**
+ * Neighbours a vector search asks for when it has to look past the ones that
+ * turned out to belong to somebody else. RediSearch refuses a `k` above
+ * `MAXSEARCHRESULTS`, whose default this matches; a smaller ceiling is what
+ * lets a thousand of a neighbour's vectors hide one of the caller's.
+ */
+const KNN_CEILING = 10000;
+
+/**
  * How RediSearch breaks a stored value into the tokens it indexes: it keeps
  * letters, digits, `_` and everything non-ASCII inside a token, and splits on
  * the punctuation and whitespace listed here.
@@ -849,10 +857,14 @@ export class RedisStore {
         let hits = await nearest(queryStr, Math.max(wanted, 1));
         // Too few of the nearest belonged to the caller: either the namespace
         // is sparse among the vectors, or the narrowing missed it. Looking
-        // further out with no narrowing at all covers both. KNN cannot page,
-        // and RediSearch refuses a `k` above MAXSEARCHRESULTS, so this widens
-        // to a bounded ceiling rather than doubling until it fits.
-        if (hits.length < wanted) hits = await nearest("*", 1000);
+        // further out with no narrowing at all covers both.
+        //
+        // KNN cannot page, so the only way to see further is a larger `k`,
+        // and how much further is needed depends on how many nearer vectors
+        // belong to somebody else. This asks for as many as the server will
+        // serve, because asking for fewer is how a caller's one document
+        // hides behind a thousand of a neighbour's.
+        if (hits.length < wanted) hits = await nearest("*", KNN_CEILING);
 
         const found: { hit: (typeof hits)[number]; value: StoreDocument }[] =
           [];
@@ -956,21 +968,36 @@ export class RedisStore {
         const prefix = (doc.value as unknown as StoreDocument).prefix;
         const parts = prefix.split(".");
 
-        // The same segment rule the reads use, so there is one definition of
-        // what "inside this namespace" means rather than two to keep in step.
-        if (
-          options?.prefix &&
-          !isWithinNamespace(prefix, options.prefix.join("."))
-        )
-          continue;
-        if (
-          options?.suffix &&
-          !isWithinNamespace(
-            parts.slice().reverse().join("."),
-            options.suffix.slice().reverse().join(".")
-          )
-        )
-          continue;
+        // Apply prefix filter if specified
+        if (options?.prefix) {
+          // Check if this namespace starts with the specified prefix
+          if (parts.length < options.prefix.length) continue;
+
+          let matches = true;
+          for (let i = 0; i < options.prefix.length; i++) {
+            if (parts[i] !== options.prefix[i]) {
+              matches = false;
+              break;
+            }
+          }
+          if (!matches) continue;
+        }
+
+        // Apply suffix filter if specified
+        if (options?.suffix) {
+          // Check if this namespace ends with the specified suffix
+          if (parts.length < options.suffix.length) continue;
+
+          let matches = true;
+          const startIdx = parts.length - options.suffix.length;
+          for (let i = 0; i < options.suffix.length; i++) {
+            if (parts[startIdx + i] !== options.suffix[i]) {
+              matches = false;
+              break;
+            }
+          }
+          if (!matches) continue;
+        }
 
         // Apply max depth
         if (options?.maxDepth) {
