@@ -313,7 +313,6 @@ export interface StoreConfig {
 const REDIS_KEY_SEPARATOR = ":";
 const STORE_PREFIX = "store";
 const STORE_VECTOR_PREFIX = "store_vectors";
-const EXACT_NAMESPACE_FIELD = "prefix_exact";
 
 const SCHEMAS = [
   {
@@ -370,7 +369,6 @@ export class RedisStore {
   private readonly indexConfig?: IndexConfig;
   private readonly ttlConfig?: TTLConfig;
   private readonly embeddings?: any;
-  private exactNamespaceAvailable = false;
 
   constructor(client: RedisConnection, config?: StoreConfig) {
     this.client = client;
@@ -459,30 +457,6 @@ export class RedisStore {
         }
       }
     }
-
-    this.exactNamespaceAvailable = true;
-    for (const index of this.indexConfig
-      ? [SCHEMAS[0].index, SCHEMAS[1].index]
-      : [SCHEMAS[0].index]) {
-      try {
-        await this.client.ft.alter(index, {
-          "$.prefix": {
-            type: "TAG",
-            AS: EXACT_NAMESPACE_FIELD,
-            CASESENSITIVE: true,
-          },
-        } as any);
-      } catch (error) {
-        if (
-          errorIncludes(error, "noperm") ||
-          errorIncludes(error, "unknown command")
-        ) {
-          this.exactNamespaceAvailable = false;
-        } else if (!errorIncludes(error, "duplicate field in schema")) {
-          throw error;
-        }
-      }
-    }
   }
 
   private namespaceTerms(prefix: string): string {
@@ -498,14 +472,15 @@ export class RedisStore {
    *
    * `keep` decides membership only -- it must not act on what it accepts, so
    * that the caller can tell "which documents" apart from "what to do with
-   * them". Finding nothing is not proof that nothing is there: a term derived
-   * from a label may never have been indexed under that spelling, so an empty
-   * result is retried once against `widened`. Pass `undefined` for `widened`
-   * when the narrowing is exact and so cannot miss.
+   * them". Finding nothing is not proof that nothing is there: every term a
+   * label yields may be a RediSearch stopword, leaving a query that matches
+   * nothing at all, so an empty result is retried once against `widened`.
+   * A miss is always total rather than partial -- a nested namespace yields
+   * every term its parent does -- so a non-empty result needs no retry.
    */
   private async collectCandidates<T>(
     narrowed: string,
-    widened: string | undefined,
+    widened: string,
     wanted: number,
     keep: (value: StoreDocument, id: string) => T | undefined,
     searchOptions: Record<string, unknown> = {}
@@ -531,8 +506,7 @@ export class RedisStore {
     };
 
     const kept = await run(narrowed);
-    if (kept.length > 0 || widened === undefined || narrowed === widened)
-      return kept;
+    if (kept.length > 0 || narrowed === widened) return kept;
     return run(widened);
   }
 
@@ -542,17 +516,13 @@ export class RedisStore {
   ): Promise<{ id: string; value: StoreDocument } | undefined> {
     const keyFilter =
       key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
-    const candidates = this.exactNamespaceAvailable
-      ? `@${EXACT_NAMESPACE_FIELD}:{${this.escapeTagValue(prefix)}}`
-      : this.namespaceTerms(prefix);
+    const candidates = this.namespaceTerms(prefix);
     const narrowed =
       keyFilter === undefined ? candidates : `(${candidates}) (${keyFilter})`;
 
     const [found] = await this.collectCandidates(
       narrowed,
-      // An exact tag names the namespace outright, so there is nothing a
-      // wider query could turn up that this one missed.
-      this.exactNamespaceAvailable ? undefined : (keyFilter ?? "*"),
+      keyFilter ?? "*",
       1,
       (value, id) =>
         value.prefix === prefix && value.key === key ? { id, value } : undefined
@@ -934,8 +904,8 @@ export class RedisStore {
       }
 
       return namespaces;
-    } catch (error) {
-      if (errorIncludes(error, "no such index")) {
+    } catch (error: any) {
+      if (error.message?.includes("no such index")) {
         return [];
       }
       throw error;
@@ -1054,8 +1024,8 @@ export class RedisStore {
           // Index info might not be available
         }
       }
-    } catch (error) {
-      if (!errorIncludes(error, "no such index")) {
+    } catch (error: any) {
+      if (!error.message?.includes("no such index")) {
         throw error;
       }
     }

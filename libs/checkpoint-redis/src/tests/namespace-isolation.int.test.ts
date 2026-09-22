@@ -126,7 +126,7 @@ it("isolates exact updates and deletes with colliding keys", async () => {
   expect(await store.get(["scope", "one", "child"], "same")).not.toBeNull();
 });
 
-it("adds the exact namespace field without rewriting existing documents", async () => {
+it("reads documents written by an older client without rewriting them", async () => {
   expect((await store.get(["upgrade", "legacy"], "legacy"))?.namespace).toEqual([
     "upgrade",
     "legacy",
@@ -140,27 +140,10 @@ it("adds the exact namespace field without rewriting existing documents", async 
   });
 });
 
-it("falls back safely when setup cannot alter an existing index", async () => {
-  const alter = vi
-    .spyOn(container.client.ft, "alter")
-    .mockRejectedValue(new Error("NOPERM cannot run FT.ALTER"));
-  const fallbackStore = new RedisStore(container.client);
-  await fallbackStore.setup();
-  alter.mockRestore();
-
-  expect((await fallbackStore.get(["tenant", "a"], "key0"))?.namespace).toEqual([
-    "tenant",
-    "a",
-  ]);
-  expect(await fallbackStore.get(["tenant", "a"], "key2")).toBeNull();
-});
-
-it("propagates unexpected setup failures", async () => {
-  const alter = vi
-    .spyOn(container.client.ft, "alter")
-    .mockRejectedValue(new Error("connection lost"));
-  await expect(new RedisStore(container.client).setup()).rejects.toThrow(
-    "connection lost"
-  );
-  alter.mockRestore();
+it("finds a namespace whose every label is a RediSearch stopword", async () => {
+  // "a" and "is" are default stopwords, so the narrowed query matches
+  // nothing at all. An empty result must not be read as an empty namespace.
+  await store.put(["a", "is"], "stop", { v: 1 });
+  expect((await store.get(["a", "is"], "stop"))?.value).toEqual({ v: 1 });
+  expect((await store.search(["a", "is"])).map((i) => i.key)).toEqual(["stop"]);
 });
