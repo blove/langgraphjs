@@ -523,3 +523,90 @@ it("finds a namespace whose label escapes the separator after it", async () => {
     ).toBe(expected.length);
   }
 });
+
+it("uses the exact namespace tag once setup has added it", async () => {
+  // Without this the whole path could be dead code and every other test
+  // would still pass, because the fallback answers correctly.
+  const searches = vi.spyOn(container.client.ft, "search");
+  await store.get(["tenant", "a"], "key0");
+  const queries = searches.mock.calls.map(([, query]) => String(query));
+  searches.mockRestore();
+
+  expect(queries[0]).toContain("@prefix_exact:{");
+  expect(queries[0]).not.toContain("@prefix:(");
+  // One lookup, not a lookup plus a fallback.
+  expect(queries).toHaveLength(1);
+});
+
+it("reads through the older query path when setup was never called", async () => {
+  // A consumer that upgrades without pinning, and never calls setup(), must
+  // behave exactly as it did before: the flag starts false and stays false.
+  const neverSetUp = new RedisStore(container.client);
+  const searches = vi.spyOn(container.client.ft, "search");
+  const item = await neverSetUp.get(["tenant", "a"], "key0");
+  const queries = searches.mock.calls.map(([, query]) => String(query));
+  searches.mockRestore();
+
+  expect(item?.key).toBe("key0");
+  expect(queries.every((q) => !q.includes("@prefix_exact:{"))).toBe(true);
+});
+
+it("keeps working when the field disappears after setup found it", async () => {
+  // RediSearch answers an unknown field by dropping that clause, not by
+  // erroring, so "(@prefix_exact:{ns}) (@key:{k})" quietly becomes
+  // "@key:{k}" and verification still picks the right document. With no key
+  // to carry it, though, the query reduces to nothing at all and returns no
+  // results -- so an empty answer from the exact tag is never conclusive,
+  // and this is the case that proves the fallback is load-bearing.
+  const store2 = new RedisStore(container.client);
+  await store2.setup();
+  await store2.put(["vanish", "scope"], "", { v: 1 });
+  await store2.put(["vanish", "scope"], "withkey", { v: 2 });
+
+  await container.client.sendCommand(["FT.DROPINDEX", "store"]);
+  await container.client.sendCommand([
+    "FT.CREATE", "store", "ON", "JSON", "PREFIX", "1", "store:",
+    "SCHEMA",
+    "$.prefix", "AS", "prefix", "TEXT",
+    "$.key", "AS", "key", "TAG",
+    "$.created_at", "AS", "created_at", "NUMERIC",
+    "$.updated_at", "AS", "updated_at", "NUMERIC",
+  ]);
+  await vi.waitFor(
+    async () => {
+      const info = await container.client.sendCommand(["FT.INFO", "store"]);
+      expect(JSON.stringify(info).includes("prefix_exact")).toBe(false);
+      expect(
+        Array.isArray(info) && Number(info[info.indexOf("indexing") + 1])
+      ).toBe(0);
+    },
+    { timeout: 30000 }
+  );
+
+  // store2 still believes the tag is queryable. The answer must not depend
+  // on that being true -- for either shape of key.
+  expect((await store2.get(["vanish", "scope"], ""))?.value).toEqual({ v: 1 });
+  expect((await store2.get(["vanish", "scope"], "withkey"))?.value).toEqual({
+    v: 2,
+  });
+
+  await store2.setup();
+});
+
+it("falls back when the server refuses FT.ALTER", async () => {
+  const alter = vi
+    .spyOn(container.client.ft, "alter")
+    .mockRejectedValue(new Error("NOPERM this user has no permissions"));
+  const refused = new RedisStore(container.client);
+  await expect(refused.setup()).resolves.toBeUndefined();
+  alter.mockRestore();
+
+  await refused.put(["noperm", "scope"], "k", { v: 2 });
+  const searches = vi.spyOn(container.client.ft, "search");
+  expect((await refused.get(["noperm", "scope"], "k"))?.value).toEqual({ v: 2 });
+  const queries = searches.mock.calls.map(([, query]) => String(query));
+  searches.mockRestore();
+  // A refused ALTER must leave the store on the older path, not merely
+  // produce right answers by way of a query it should not be making.
+  expect(queries.every((q) => !q.includes("@prefix_exact:{"))).toBe(true);
+});

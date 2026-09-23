@@ -314,6 +314,13 @@ const REDIS_KEY_SEPARATOR = ":";
 const STORE_PREFIX = "store";
 const STORE_VECTOR_PREFIX = "store_vectors";
 
+/**
+ * A case-sensitive TAG view of the namespace, added to the index by
+ * `setup()`. It names a namespace outright, so a point lookup does not have
+ * to guess at how RediSearch tokenised it.
+ */
+const EXACT_NAMESPACE_FIELD = "prefix_exact";
+
 const SCHEMAS = [
   {
     index: "store",
@@ -403,6 +410,8 @@ export class RedisStore {
   private readonly ttlConfig?: TTLConfig;
   private readonly embeddings?: any;
 
+  private exactNamespaceAvailable = false;
+
   constructor(client: RedisConnection, config?: StoreConfig) {
     this.client = client;
     this.indexConfig = config?.index;
@@ -489,6 +498,25 @@ export class RedisStore {
           console.error("Failed to create vector index:", error.message);
         }
       }
+    }
+
+    // A TAG view of the namespace already stored on every document, so
+    // FT.ALTER backfills it and nothing is rewritten. Failing is not an
+    // error: a server too old for it, or an ACL that refuses it, leaves
+    // lookups on the query path every earlier version used.
+    try {
+      await this.client.ft.alter(SCHEMAS[0].index, {
+        "$.prefix": {
+          type: "TAG",
+          AS: EXACT_NAMESPACE_FIELD,
+          CASESENSITIVE: true,
+        },
+      } as any);
+      this.exactNamespaceAvailable = true;
+    } catch (error: any) {
+      this.exactNamespaceAvailable = !!error.message
+        ?.toLowerCase()
+        .includes("duplicate field");
     }
   }
 
@@ -634,15 +662,30 @@ export class RedisStore {
   ): Promise<StoreCandidate | undefined> {
     const keyFilter =
       key === "" ? undefined : `@key:{${this.escapeTagValue(key)}}`;
-    const candidates = this.namespaceTerms(prefix);
-    const narrowed =
-      keyFilter === undefined ? candidates : `(${candidates}) (${keyFilter})`;
+    const isTheOne = (value: StoreDocument) =>
+      value.prefix === prefix && value.key === key;
+    const withKey = (query: string) =>
+      keyFilter === undefined ? query : `(${query}) (${keyFilter})`;
+
+    // The exact tag names the namespace outright, so this path never has to
+    // reason about how RediSearch tokenised it.
+    if (this.exactNamespaceAvailable) {
+      const exact = withKey(
+        `@${EXACT_NAMESPACE_FIELD}:{${this.escapeTagValue(prefix)}}`
+      );
+      const [hit] = await this.collectCandidates(exact, exact, 1, isTheOne);
+      if (hit) return hit;
+      // Nothing came back, and on an index without the field that is what
+      // comes back: RediSearch answers an unknown field with no results
+      // rather than an error, so an empty answer here is never conclusive.
+      // Falling through costs a second lookup and cannot be wrong.
+    }
 
     const [found] = await this.collectCandidates(
-      narrowed,
+      withKey(this.namespaceTerms(prefix)),
       keyFilter ?? "*",
       1,
-      (value) => value.prefix === prefix && value.key === key
+      isTheOne
     );
     return found;
   }
